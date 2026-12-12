@@ -201,6 +201,18 @@ typedef struct {
                               * here — see the header's beam-schedule doc) */
 } GcnSi;
 
+/* Optional command-driven devices. Host wiring is supplied by the caller
+ * and never serialized with the SI register file. Lengths are in bytes
+ * from the console perspective. A false result means no response. */
+typedef bool (*GcnSiTransferFn)(void* user, u32 port, u8* buffer, u32 out_size, u32 in_size);
+typedef struct {
+    GcnSiTransferFn transfer;
+    void* user;
+    u32 ports;
+} GcnSiDevices;
+
+void gcn_si_write_devices(GcnSi* si, u32 addr, u32 value, u8 size, const GcnSiDevices* devices);
+void gcn_si_beam_poll_devices(GcnSi* si, u32 halfline, int field, const GcnSiDevices* devices);
 void gcn_si_init(GcnSi* si);
 /* Register the SI interrupt-line sink (boot.c trampoline into PI INT_CAUSE_SI). */
 void gcn_si_set_irq(GcnSi* si, GcnSiIrqFn fn, void* user);
