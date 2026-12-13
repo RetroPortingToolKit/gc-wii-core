@@ -72,8 +72,9 @@ static void si_pad_report(const GcnSi* si, u32 port, u32* hi, u32* lo) {
  * latch NOREP (SetNoResponse, SI.cpp:538-539) — both real per-channel latches,
  * not values re-derived on read. Called only from gcn_si_beam_poll, the beam-
  * scheduled hook (see the header doc). */
-static void si_poll(GcnSi* si) {
+static void si_poll(GcnSi* si, const GcnSiDevices* devices) {
     for (u32 n = 0; n < GCN_SI_CHANNELS; n++) {
+        if (devices && (devices->ports & (1u << n))) continue;
         if (si->ch[n].connected) {
             si->ch[n].rdst = 1;
             si_pad_report(si, n, &si->ch[n].in_hi, &si->ch[n].in_lo);
@@ -207,6 +208,11 @@ static void si_update_interrupts(GcnSi* si) {
  * si_update_interrupts, hence sits after it. */
 void gcn_si_beam_poll(void* user, u32 half_line_count, int is_at_field_boundary) {
     GcnSi* si = (GcnSi*)user;
+    gcn_si_beam_poll_devices(si, half_line_count, is_at_field_boundary, NULL);
+}
+
+void gcn_si_beam_poll_devices(GcnSi* si, u32 half_line_count, int is_at_field_boundary,
+                              const GcnSiDevices* devices) {
     if (is_at_field_boundary) {
         s_input_field++;
         while (s_input_count && s_inputs[s_input_head].field<=s_input_field) {
@@ -216,7 +222,7 @@ void gcn_si_beam_poll(void* user, u32 half_line_count, int is_at_field_boundary)
     }
 
     if (half_line_count == si->next_poll_halfline) {
-        si_poll(si);
+        si_poll(si, devices);
         si_update_interrupts(si);   /* UpdateDevices ends in UpdateInterrupts, SI.cpp:550 */
         u32 x = (si->poll >> GCN_SI_POLL_X_SHIFT) & GCN_SI_POLL_X_MASK;
         si->next_poll_halfline += 2u * x;
@@ -232,13 +238,23 @@ void gcn_si_beam_poll(void* user, u32 half_line_count, int is_at_field_boundary)
  * SI_DeviceGCController.cpp; the pad state reflects the Observability
  * input-injection surface for the addressed channel. Exact command responses are validated against the extended
  * (post-sc) oracle. */
-static void si_run_buffer(GcnSi* si) {
+static void si_run_buffer(GcnSi* si, const GcnSiDevices* devices) {
     u32 chan = (si->comcsr & GCN_SI_CSR_CHANNEL) >> 1u;
     GcnSiChannel* c = &si->ch[chan];
 
     si->comcsr &= ~GCN_SI_CSR_TSTART;      /* completes synchronously */
 
-    if (!c->connected) {
+    const bool external = devices && (devices->ports & (1u << chan));
+    if (external && devices->transfer) {
+        u32 tx = (si->comcsr & GCN_SI_CSR_OUTLNGTH) >> 16;
+        u32 rx = (si->comcsr & GCN_SI_CSR_INLNGTH) >> 8;
+        if (devices->transfer(devices->user, chan, si->iobuf, tx ? tx : 128, rx ? rx : 128)) {
+            si->comcsr &= ~GCN_SI_CSR_COMERR;
+            si->comcsr |= GCN_SI_CSR_TCINT;
+            return;
+        }
+    }
+    if (external || !c->connected) {
         /* No device: Dolphin's RunSIBuffer gets actual_response_length < 0, sets
          * COMERR and calls SetNoResponse (SI.cpp:189-193) — latch NOREP here too,
          * the same per-channel latch a beam poll sets (si_poll). */
@@ -343,7 +359,10 @@ u32 gcn_si_read(void* user, CPUState* cpu, u32 addr, u8 size) {
 
 void gcn_si_write(void* user, CPUState* cpu, u32 addr, u32 value, u8 size) {
     (void)cpu;
-    GcnSi* si = (GcnSi*)user;
+    gcn_si_write_devices((GcnSi*)user, addr, value, size, NULL);
+}
+
+void gcn_si_write_devices(GcnSi* si, u32 addr, u32 value, u8 size, const GcnSiDevices* devices) {
     u32 off = addr - GCN_SI_BASE;
 
     if (off < 0x30u) {                      /* channel out / in_hi / in_lo */
@@ -365,7 +384,7 @@ void gcn_si_write(void* user, CPUState* cpu, u32 addr, u32 value, u8 size) {
          * by recomputation on the next read (SI.cpp:375-378). */
         if (value & GCN_SI_CSR_TSTART) {
             si->comcsr |= GCN_SI_CSR_TSTART;
-            si_run_buffer(si);          /* completes synchronously, latches TCINT */
+            si_run_buffer(si, devices);          /* completes synchronously, latches TCINT */
         }
         /* Mask/ack changes and a completed transfer's TCINT all move the line
          * (SI.cpp CSR write handler ends in UpdateInterrupts:390). */
