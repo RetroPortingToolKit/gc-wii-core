@@ -8,6 +8,7 @@
 namespace {
 std::array<GcnHitchEvent,GCN_HITCH_CAPACITY> events;
 std::array<std::atomic<uint64_t>,GCN_HITCH_CAUSE_COUNT*GCN_HITCH_DETAIL_COUNT> counters{};
+std::array<std::atomic<uint64_t>,GCN_HITCH_CAUSE_COUNT> span_ns{},span_count{};
 std::atomic<uint64_t> field{},present{};
 uint64_t written{};
 std::mutex mutex;
@@ -39,6 +40,8 @@ extern "C" uint64_t gcn_hitch_now_ns(void) {
 extern "C" void gcn_hitch_reset(void) {
     std::lock_guard lock(mutex);written=0;field=0;present=0;
     for(auto& counter:counters)counter.store(0,std::memory_order_relaxed);
+    for(auto& total:span_ns)total.store(0,std::memory_order_relaxed);
+    for(auto& total:span_count)total.store(0,std::memory_order_relaxed);
 }
 extern "C" void gcn_hitch_context(uint64_t f,uint64_t p) {
     field.store(f,std::memory_order_relaxed);present.store(p,std::memory_order_relaxed);
@@ -47,6 +50,8 @@ extern "C" void gcn_hitch_record(uint32_t cause,uint32_t detail,uint64_t key,
                                   uint64_t begin,uint64_t end,uint64_t p) {
     if(cause>=GCN_HITCH_CAUSE_COUNT || end<begin)return;
     const uint64_t duration=end-begin;
+    span_ns[cause].fetch_add(duration,std::memory_order_relaxed);
+    span_count[cause].fetch_add(1,std::memory_order_relaxed);
     if(cause!=GCN_HITCH_PIPELINE_WAIT && cause!=GCN_HITCH_GENERAL_WAIT &&
        cause!=GCN_HITCH_COMPILE && cause!=GCN_HITCH_COMPILE_QUEUE &&
        cause!=GCN_HITCH_HELD_FIELD && cause!=GCN_HITCH_AUDIO_UNDERRUN && duration<1000000)return;
@@ -63,6 +68,14 @@ extern "C" void gcn_hitch_count(uint32_t cause,uint32_t detail,uint64_t amount) 
 extern "C" uint64_t gcn_hitch_counter(uint32_t cause,uint32_t detail) {
     return cause<GCN_HITCH_CAUSE_COUNT && detail<GCN_HITCH_DETAIL_COUNT ?
         counters[cause*GCN_HITCH_DETAIL_COUNT+detail].load(std::memory_order_relaxed):0;
+}
+extern "C" uint32_t gcn_hitch_span_totals(uint64_t* duration_ns,uint64_t* spans,uint32_t capacity) {
+    const uint32_t count=capacity<GCN_HITCH_CAUSE_COUNT ? capacity:GCN_HITCH_CAUSE_COUNT;
+    for(uint32_t cause=0;cause<count;++cause) {
+        if(duration_ns)duration_ns[cause]=span_ns[cause].load(std::memory_order_relaxed);
+        if(spans)spans[cause]=span_count[cause].load(std::memory_order_relaxed);
+    }
+    return count;
 }
 extern "C" uint64_t gcn_hitch_written(void) {std::lock_guard lock(mutex);return written;}
 extern "C" uint32_t gcn_hitch_read(uint64_t after,GcnHitchEvent* out,uint32_t capacity) {
@@ -97,7 +110,15 @@ extern "C" int gcn_hitch_dump(FILE* file) {
             std::fprintf(file,",\"reason\":\"%s\"",gcn_fallback_reason_name(e.detail));
         std::fputc('}',file);
     }
-    std::fputs("],\"counters\":[",file);bool first=true;
+    std::fputs("],\"span_totals\":[",file);bool first=true;
+    for(uint32_t cause=0;cause<GCN_HITCH_CAUSE_COUNT;++cause) {
+        const auto spans=span_count[cause].load(std::memory_order_relaxed);if(!spans)continue;
+        std::fprintf(file,"%s{\"cause\":\"%s\",\"spans\":%llu,\"duration_ns\":%llu}",first?"":",",
+            gcn_hitch_cause_name(cause),(unsigned long long)spans,
+            (unsigned long long)span_ns[cause].load(std::memory_order_relaxed));
+        first=false;
+    }
+    std::fputs("],\"counters\":[",file);first=true;
     for(uint32_t cause=0;cause<GCN_HITCH_CAUSE_COUNT;++cause)
         for(uint32_t detail=0;detail<GCN_HITCH_DETAIL_COUNT;++detail) {
             const auto value=gcn_hitch_counter(cause,detail);if(!value)continue;

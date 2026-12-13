@@ -28,6 +28,7 @@
 #include "ai/ai.h"            /* advance the AI sample counter/AIINT per block */
 #include "vi/vi.h"            /* advance the VI beam counter per block       */
 #include "di/di.h"            /* complete deferred DI drive commands per block */
+#include "si/si.h"            /* complete SI transfers at their wire time       */
 #include "gx/gx.h"            /* drain the GX FIFO + execute commands per block */
 #include "pi/pi.h"            /* deliver pending external interrupts         */
 #include "debug/rings.h"      /* always-on block/PC ring */
@@ -55,6 +56,7 @@ static void native_device_progress(void* user,u32 dsp,u32 core,u64 absolute) {
     gcn_ai_tick(core);
     if (s_dstats==1) {u64 now=__rdtsc();s_tsc[2]+=now-t;t=now;}
     gcn_vi_tick(absolute);
+    gcn_si_tick(absolute);
     if (s_dstats==1) {u64 now=__rdtsc();s_tsc[3]+=now-t;t=now;}
     gcn_di_tick(cpu,core);
     if (s_dstats==1) {u64 now=__rdtsc();s_tsc[4]+=now-t;t=now;}
@@ -856,6 +858,7 @@ int gcn_dispatch_run(CPUState* ctx, u32 max_blocks) {
             if (derived) gcn_ai_tick(ai_cycles); else gcn_ai_tick_legacy();
             u64 t3 = __rdtsc(); s_tsc[2] += t3 - t2;
             gcn_vi_tick(device_cycles);
+            gcn_si_tick(device_cycles);
             u64 t4 = __rdtsc(); s_tsc[3] += t4 - t3;
             gcn_di_tick(ctx, derived ? ai_cycles : GCN_CORE_CYCLES_PER_BLOCK);
             u64 t5 = __rdtsc(); s_tsc[4] += t5 - t4;
@@ -905,6 +908,7 @@ int gcn_dispatch_run(CPUState* ctx, u32 max_blocks) {
         if (derived) gcn_ai_tick(ai_cycles);      /* pace AISCNT / AIINT while PSTAT=1 */
         else         gcn_ai_tick_legacy();
         gcn_vi_tick(device_cycles);              /* sweep the VI beam + latch DIs */
+        gcn_si_tick(device_cycles);              /* SI transfers reach their wire time */
         gcn_di_tick(ctx, derived ? ai_cycles : GCN_CORE_CYCLES_PER_BLOCK);
         gcn_gx_tick(derived ? ai_cycles : GCN_CORE_CYCLES_PER_BLOCK);
 #endif

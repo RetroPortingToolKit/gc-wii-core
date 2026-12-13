@@ -26,6 +26,7 @@ static uint32_t internal_scale=1;
 #endif
 #include "present_trace.hpp"
 #include "hitch_sink.hpp"
+#include "gx_counters.hpp"
 #include "render_path.hpp"
 #include "gfx/pipeline_cache.hpp"
 #include <gcnllr/native_render_path.h>
@@ -130,6 +131,9 @@ GcnllrNativeGxStatus state{};
 GcWiiNativeFrameStatus native_frame_state{};
 std::atomic<bool> failed{};
 std::atomic<uint64_t> readback_ns{};
+// Texture-copy provider path counts and host sub-times (status, exit report).
+std::atomic<uint64_t> eager_texture_copies{},owned_texture_copies{};
+std::atomic<uint64_t> copy_resolve_ns{},copy_write_ns{},owned_copy_capture_ns{};
 std::atomic<uint64_t> resident_textures{},resident_texture_hits{},resident_texture_materializations{},resident_texture_incompatible{};
 std::unique_ptr<gcnllr::FifoWorker> fifo_worker;
 // Adapted donor recording ownership: a frame transition cannot close Aurora's
@@ -666,7 +670,7 @@ std::shared_ptr<aurora::gfx::TextureRef> owned_texture(uint32_t address,uint32_t
     }
 #endif
     resident_texture_incompatible.fetch_add(1,std::memory_order_relaxed);
-    if(profile) {
+    {   // At most one line per distinct shape, bounded by the table.
         const std::array<uint32_t,10> key{format,width,height,size,t.format,t.width,t.height,c.row_bytes,c.rows,c.stride};
         const auto end=incompatible_views.begin()+incompatible_view_count;
         if(incompatible_view_count<incompatible_views.size() && std::find(incompatible_views.begin(),end,key)==end) {
@@ -841,7 +845,9 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
 #if GCNLLR_ASYNC_COPIES
         if(streamed_readbacks>=16)retire_streams(true);
 #endif
+        const auto capture_begin=Clock::now();
         auto texture=aurora::gfx::gxcore::capture_owned_efb_copy(command,!GCNLLR_GPU_FRAME_PACKETS);
+        owned_copy_capture_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-capture_begin).count(),std::memory_order_relaxed);
         if(GCNLLR_GPU_FRAME_PACKETS)gcnllr::gpu_bridge::note_recorded_copy();
 #if GCNLLR_ASYNC_COPIES
         auto stream=std::make_shared<StreamedBytes>();stream->texture=texture;
@@ -872,13 +878,23 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
         queue_stream(descriptor.token,descriptor.address,stream);
 #endif
         resident_textures.fetch_add(1,std::memory_order_relaxed);
+        owned_texture_copies.fetch_add(1,std::memory_order_relaxed);
         ++state.texture_copies;
         invalidate_memory_observations();sink->memory_boundary();
         return;
     }
     retire_streams(true);
+    const auto resolve_begin=Clock::now();
     aurora::gfx::gxcore::copy_efb_to_texture(command);
+    const auto readback_begin=Clock::now();
     const auto bytes=aurora::gfx::gxcore::read_efb_copy(command);
+    const auto write_begin=Clock::now();
+    const auto elapsed=[](Clock::time_point a,Clock::time_point b) {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count());
+    };
+    copy_resolve_ns.fetch_add(elapsed(resolve_begin,readback_begin),std::memory_order_relaxed);
+    // The eager GPU round trip (segment, wait, encode) is a readback too.
+    readback_ns.fetch_add(elapsed(readback_begin,write_begin),std::memory_order_relaxed);
     if (bytes.size()!=size_t(row_bytes)*rows)
         throw std::runtime_error("Native texture-copy CPU materialization is unsupported");
     machine_effect([&]{
@@ -887,6 +903,8 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
                                    row_bytes,0,0,0,0))
                 throw std::runtime_error("Machine rejected GPU texture-copy write");
     });
+    copy_write_ns.fetch_add(elapsed(write_begin,Clock::now()),std::memory_order_relaxed);
+    eager_texture_copies.fetch_add(1,std::memory_order_relaxed);
     if(stride==row_bytes)
         aurora::gfx::gxcore::publish_efb_copy_memory(command.dest_address,bytes.data(),uint32_t(bytes.size()),
             command.destination_width,command.destination_height,command.format);
@@ -970,6 +988,39 @@ void stop() {
     if (initialized) std::fprintf(stderr,"[native-gx-summary] draws=%llu copies=%llu presents=%llu readback_ms=%.3f\n",
         (unsigned long long)state.draws,(unsigned long long)state.display_copies,
         (unsigned long long)state.presents,double(readback_ns.load(std::memory_order_relaxed))/1e6);
+    if (initialized) {
+        // Effective texture-copy provider: the build selection plus whether
+        // the machine accepted GPU ownership (config.own_copy).
+        const bool owned_provider=(!GCNLLR_GPU_OWNED_DISPLAY || GCNLLR_GPU_OWNED_TEXTURES) && config.own_copy;
+        const auto load=[](const std::atomic<uint64_t>& v){return (unsigned long long)v.load(std::memory_order_relaxed);};
+        std::fprintf(stderr,"[native-texture-copies] provider=%s gpu_owned_textures=%d gpu_owned_display=%d "
+            "texture_copies=%llu owned=%llu eager=%llu resident_textures=%llu resident_texture_hits=%llu "
+            "resident_texture_materializations=%llu resident_texture_incompatible=%llu incompatible_shapes=%zu "
+            "owned_capture_ms=%.3f eager_resolve_ms=%.3f eager_segment_ms=%.3f eager_wait_ms=%.3f eager_encode_ms=%.3f eager_write_ms=%.3f\n",
+            owned_provider ? "gpu-owned":"eager",int(GCNLLR_GPU_OWNED_TEXTURES),int(GCNLLR_GPU_OWNED_DISPLAY),
+            (unsigned long long)state.texture_copies,load(owned_texture_copies),load(eager_texture_copies),
+            load(resident_textures),load(resident_texture_hits),load(resident_texture_materializations),
+            load(resident_texture_incompatible),incompatible_view_count,
+            double(load(owned_copy_capture_ns))/1e6,double(load(copy_resolve_ns))/1e6,
+            double(gcnllr::gx_counters::get(gcnllr::gx_counters::counters.copy_segment_ns))/1e6,
+            double(gcnllr::gx_counters::get(gcnllr::gx_counters::counters.copy_wait_ns))/1e6,
+            double(gcnllr::gx_counters::get(gcnllr::gx_counters::counters.copy_encode_ns))/1e6,
+            double(load(copy_write_ns))/1e6);
+        const auto& c=gcnllr::gx_counters::counters;
+        const auto get=[](const std::atomic<uint64_t>& v){return (unsigned long long)gcnllr::gx_counters::get(v);};
+        std::fprintf(stderr,"[native-texture-cache] palette hits=%llu conversions=%llu convert_ms=%.3f create_ms=%.3f uncached=%llu "
+            "miss(no_identity=%llu new_object=%llu no_handle=%llu texture_data=%llu tlut_object=%llu tlut_data=%llu) "
+            "static hits=%llu creates=%llu create_ms=%.3f uncached=%llu "
+            "miss(no_identity=%llu new_object=%llu no_handle=%llu texture_data=%llu tlut_attached=%llu) "
+            "dynamic_palette=%llu upload_mib=%.3f\n",
+            get(c.palette_hits),get(c.palette_conversions),double(get(c.palette_convert_ns))/1e6,
+            double(get(c.palette_create_ns))/1e6,get(c.palette_uncached),
+            get(c.palette_misses[0]),get(c.palette_misses[1]),get(c.palette_misses[2]),get(c.palette_misses[3]),
+            get(c.palette_misses[4]),get(c.palette_misses[5]),
+            get(c.static_hits),get(c.static_creates),double(get(c.static_create_ns))/1e6,get(c.static_uncached),
+            get(c.static_misses[0]),get(c.static_misses[1]),get(c.static_misses[2]),get(c.static_misses[3]),
+            get(c.static_misses[4]),get(c.dynamic_palette_conversions),double(get(c.upload_bytes))/1048576.0);
+    }
     if (initialized && frontend) std::fprintf(stderr,"[native-gx-fifo] bytes=%llu pending=%zu\n",
         (unsigned long long)state.fifo_bytes,frontend->pending_fifo_size());
 #if GCNLLR_GX_ONE_COPY
@@ -1097,6 +1148,7 @@ int start(const GcnllrNativeGxConfig* input) {
                 throw std::runtime_error("Fixed display aspect must be WIDTH:HEIGHT");
         }
         aurora::webgpu::set_fixed_present_aspect(present_width,present_height);
+        gcnllr::gpu_bridge::set_default_aspect(present_width,present_height);
         SDL_SetHint("GCNLLR_VALIDATE_GPU",std::getenv("GCNLLR_GPU_VALIDATE") ? "1" : "0");
 #ifdef _WIN32
         HMODULE module{};char path[32768]{};
@@ -1338,6 +1390,27 @@ void status(GcnllrNativeGxStatus* output) {
     output->resident_texture_hits=resident_texture_hits.load(std::memory_order_relaxed);
     output->resident_texture_materializations=resident_texture_materializations.load(std::memory_order_relaxed);
     output->resident_texture_incompatible=resident_texture_incompatible.load(std::memory_order_relaxed);
+    namespace counted=gcnllr::gx_counters;
+    const auto& c=counted::counters;
+    static_assert(counted::MissKinds==GCNLLR_NATIVE_GX_TEXTURE_MISS_KINDS);
+    output->palette_hits=counted::get(c.palette_hits);output->palette_uncached=counted::get(c.palette_uncached);
+    output->palette_conversions=counted::get(c.palette_conversions);
+    output->palette_convert_ns=counted::get(c.palette_convert_ns);output->palette_create_ns=counted::get(c.palette_create_ns);
+    output->static_texture_hits=counted::get(c.static_hits);output->static_texture_uncached=counted::get(c.static_uncached);
+    output->static_texture_creates=counted::get(c.static_creates);output->static_texture_create_ns=counted::get(c.static_create_ns);
+    for(unsigned i=0;i<counted::MissKinds;++i) {
+        output->palette_misses[i]=counted::get(c.palette_misses[i]);
+        output->static_texture_misses[i]=counted::get(c.static_misses[i]);
+    }
+    output->dynamic_palette_conversions=counted::get(c.dynamic_palette_conversions);
+    output->texture_upload_bytes=counted::get(c.upload_bytes);
+    output->eager_texture_copies=eager_texture_copies.load(std::memory_order_relaxed);
+    output->owned_texture_copies=owned_texture_copies.load(std::memory_order_relaxed);
+    output->copy_resolve_ns=copy_resolve_ns.load(std::memory_order_relaxed);
+    output->copy_segment_ns=counted::get(c.copy_segment_ns);output->copy_wait_ns=counted::get(c.copy_wait_ns);
+    output->copy_encode_ns=counted::get(c.copy_encode_ns);
+    output->copy_write_ns=copy_write_ns.load(std::memory_order_relaxed);
+    output->owned_copy_capture_ns=owned_copy_capture_ns.load(std::memory_order_relaxed);
 }
 int service() {
     if(!initialized || failed.load())return 0;

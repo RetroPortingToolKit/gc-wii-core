@@ -144,6 +144,7 @@ struct ScanoutView {
     uint32_t trim_lines{};
 };
 static ScanoutView scanout_view;
+static uint32_t default_aspect_width{},default_aspect_height{};
 static uint64_t scanout_native_ns{};
 #endif
 static std::array<wgpu::RenderPipeline,8> clear_pipelines;
@@ -1322,7 +1323,8 @@ static bool queue_scanout_packet(
 #else
     const bool adapted_view = display != target;
     gfx::machine_present_next_scanout(std::move(display),interpolationTarget,
-                                     adapted_view ? aspect_width : 0,adapted_view ? aspect_height : 0,
+                                     adapted_view ? aspect_width : default_aspect_width,
+                                     adapted_view ? aspect_height : default_aspect_height,
                                      scanout_native_ns);
     draw_mouse_settings();
     aurora_end_frame();
@@ -1351,6 +1353,17 @@ static bool queue_scanout(const wgpu::Buffer& buffer,uint32_t width,uint32_t hei
 }
 #endif
 
+// A queued present carries its own aspect, including interpolated phases.
+// Keep the user selection on ordinary frames and restore it on leaving
+// a local multiplayer viewport, where zero means follow the window.
+void set_default_aspect(uint32_t width,uint32_t height) {
+#if GCNLLR_QUEUED_PRESENT
+    default_aspect_width=width;
+    default_aspect_height=height;
+#else
+    (void)width;(void)height;
+#endif
+}
 void set_scanout_view(uint32_t x,uint32_t y,uint32_t columns,uint32_t rows,
                       uint32_t aspect_width,uint32_t aspect_height,uint32_t trim_lines) {
 #if GCNLLR_QUEUED_PRESENT

@@ -41,6 +41,8 @@ struct Span {
     uint32_t cause,detail;uint64_t key,begin,present;
     explicit Span(uint32_t c,uint32_t d=0,uint64_t k=0,uint64_t p=0)
         :cause(c),detail(d),key(k),begin(now()),present(p){}
-    ~Span(){const auto end=now();if(end-begin>=1000000)emit(cause,detail,key,begin,end,present);}
+    // Every span reaches the sink: the ring keeps always-on per-cause totals
+    // and applies its own event threshold (gcn_hitch_record).
+    ~Span(){emit(cause,detail,key,begin,now(),present);}
 };
 }

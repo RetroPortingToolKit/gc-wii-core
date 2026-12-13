@@ -390,7 +390,177 @@ extern "C" bool gcnllr_aurora_geometry_epoch(const void*,uint32_t,uint32_t*,uint
         '#include "'+(root/'retail_checkpoint.inc').as_posix()+'"\n} // namespace aurora::gx::fifo')
     return prefix+text
 
-def compose_texture(text):
+def cache_palette_variants(text):
+    # Texture identity and data version are supplied by the memory owner.
+    # Retain the palette bytes themselves, never pointers to guest memory.
+    anchor='std::atomic_bool s_staticTextureCacheClearPending = false;'
+    text=once(text,anchor,anchor+'''
+struct PaletteVariant {
+  u32 texture, version, format;
+  std::vector<u8> palette;
+  gfx::TextureHandle handle;
+  size_t cost;
+};
+struct PaletteVariants {
+  static constexpr size_t budget = 64u << 20;
+  std::list<PaletteVariant> lru;
+  size_t bytes = 0;
+
+  void clear() { lru.clear(); bytes = 0; }
+  void evict(u32 id) {
+    for (auto it = lru.begin(); it != lru.end();) {
+      if (it->texture == id) {
+        bytes -= it->cost;
+        it = lru.erase(it);
+      } else ++it;
+    }
+  }
+  gfx::TextureHandle find(const GXTexObj_& obj, const GXTlutObj_& tlut) {
+    for (auto it = lru.begin(); it != lru.end(); ++it) {
+      if (it->texture == obj.texObjId && it->version == obj.texDataVersion &&
+          it->format == static_cast<u32>(tlut.format) && it->palette.size() == size_t(tlut.numEntries)*2 &&
+          !std::memcmp(it->palette.data(), tlut.data, it->palette.size())) {
+        lru.splice(lru.begin(), lru, it);
+        return lru.front().handle;
+      }
+    }
+    return {};
+  }
+  void insert(const GXTexObj_& obj, const GXTlutObj_& tlut, const gfx::TextureHandle& handle, size_t size) {
+    const size_t n = size_t(tlut.numEntries)*2;
+    const auto* data = static_cast<const u8*>(tlut.data);
+    if (!handle || size + n > budget) return;
+    while (lru.size() >= 512 || bytes + size + n > budget) {
+      bytes -= lru.back().cost;
+      lru.pop_back();
+    }
+    lru.push_front({obj.texObjId, obj.texDataVersion, static_cast<u32>(tlut.format),
+                    std::vector<u8>(data, data+n), handle, size+n});
+    bytes += size+n;
+  }
+};
+PaletteVariants s_paletteVariants;
+''')
+    text=text.replace('  s_textureObjectCaches.clear();','  s_paletteVariants.clear();\n  s_textureObjectCaches.clear();')
+    anchor='void evict_texture_object(u32 texObjId) noexcept {'
+    text=once(text,anchor,anchor+'\n  s_paletteVariants.evict(texObjId);')
+    # Replacement lookup and dynamic textures take precedence. Keep the
+    # existing object cache as the first lookup and refill it on a hit.
+    anchor='    const auto gcnllr_convert = gcnllr::gx_counters::now_ns();'
+    text=once(text,anchor,'''    const bool reusable = obj.texObjId && !obj.no_cache() && !tlut.no_cache() &&
+                          tlut.data && tlut.numEntries;
+    if (reusable) {
+      if (auto hit = s_paletteVariants.find(obj, tlut)) {
+        store_cached_texture(obj, hit, tlut.tlutObjId, tlut.tlutDataVersion);
+        gcnllr::gx_counters::add(gcnllr::gx_counters::counters.palette_hits);
+        return hit;
+      }
+    }
+    gcnllr::gx_counters::add(gcnllr::gx_counters::counters.palette_misses[gcnllr_miss]);
+'''+anchor)
+    anchor='    handle->hasArbitraryMips = converted.hasArbitraryMips;\n  }\n  if (!obj.no_cache() && !tlut.no_cache())'
+    return once(text,anchor,'''    handle->hasArbitraryMips = converted.hasArbitraryMips;
+    if (reusable) s_paletteVariants.insert(obj, tlut, handle, converted.data.size());
+  }
+  if (!obj.no_cache() && !tlut.no_cache())''')
+
+
+def instrument_texture_cache(text):
+    """Count retail texture-cache hits, misses by reason and conversion time.
+    Observation only: every branch, return and store keeps its condition."""
+    counters='gcnllr::gx_counters::counters'
+    add='gcnllr::gx_counters::add'
+    text=once(text,'''  if (obj.texObjId != 0) {
+    if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
+      const auto& entry = it->second;
+      if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == 0) {
+        return entry.handle;
+      }
+    }
+  }''','''  unsigned gcnllr_miss = gcnllr::gx_counters::MissNoIdentity;
+  if (obj.texObjId != 0) {
+    gcnllr_miss = gcnllr::gx_counters::MissNewObject;
+    if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
+      const auto& entry = it->second;
+      if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == 0) {
+        COUNTERS_ADD(COUNTERS.static_hits);
+        return entry.handle;
+      }
+      gcnllr_miss = !entry.handle ? gcnllr::gx_counters::MissNoHandle :
+          entry.texDataVersion != obj.texDataVersion ? gcnllr::gx_counters::MissTextureData :
+          gcnllr::gx_counters::MissTlutObject;
+    }
+  }
+  COUNTERS_ADD(COUNTERS.static_misses[gcnllr_miss]);'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    text=once(text,'''    handle = gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), obj.format(),
+                                        {static_cast<const uint8_t*>(obj.data), UINT32_MAX}, false, nameStr);''',
+        '''    const auto gcnllr_create = gcnllr::gx_counters::now_ns();
+    handle = gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), obj.format(),
+                                        {static_cast<const uint8_t*>(obj.data), UINT32_MAX}, false, nameStr);
+    COUNTERS_ADD(COUNTERS.static_creates);
+    COUNTERS_ADD(COUNTERS.static_create_ns, gcnllr::gx_counters::now_ns() - gcnllr_create);'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    text=once(text,'''  if (!obj.no_cache()) {
+    store_cached_texture(obj, handle);
+  }''','''  if (!obj.no_cache()) {
+    store_cached_texture(obj, handle);
+  } else {
+    COUNTERS_ADD(COUNTERS.static_uncached);
+  }'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    text=once(text,'''  if (obj.texObjId != 0) {
+    if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
+      const auto& entry = it->second;
+      if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == tlut.tlutObjId &&
+          entry.tlutDataVersion == tlut.tlutDataVersion) {
+        return entry.handle;
+      }
+    }
+  }''','''  unsigned gcnllr_miss = gcnllr::gx_counters::MissNoIdentity;
+  if (obj.texObjId != 0) {
+    gcnllr_miss = gcnllr::gx_counters::MissNewObject;
+    if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
+      const auto& entry = it->second;
+      if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == tlut.tlutObjId &&
+          entry.tlutDataVersion == tlut.tlutDataVersion) {
+        COUNTERS_ADD(COUNTERS.palette_hits);
+        return entry.handle;
+      }
+      gcnllr_miss = !entry.handle ? gcnllr::gx_counters::MissNoHandle :
+          entry.texDataVersion != obj.texDataVersion ? gcnllr::gx_counters::MissTextureData :
+          entry.tlutObjId != tlut.tlutObjId ? gcnllr::gx_counters::MissTlutObject :
+          gcnllr::gx_counters::MissTlutData;
+    }
+  }
+'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    text=once(text,'''    auto converted = gfx::convert_texture_palette(
+        obj.format(), obj.width(), obj.height(), obj.mip_count(), {static_cast<const u8*>(obj.data), UINT32_MAX},
+        tlut.format, tlut.numEntries, {static_cast<const u8*>(tlut.data), static_cast<size_t>(tlut.numEntries) * 2});''',
+        '''    const auto gcnllr_convert = gcnllr::gx_counters::now_ns();
+    auto converted = gfx::convert_texture_palette(
+        obj.format(), obj.width(), obj.height(), obj.mip_count(), {static_cast<const u8*>(obj.data), UINT32_MAX},
+        tlut.format, tlut.numEntries, {static_cast<const u8*>(tlut.data), static_cast<size_t>(tlut.numEntries) * 2});
+    const auto gcnllr_converted = gcnllr::gx_counters::now_ns();
+    COUNTERS_ADD(COUNTERS.palette_conversions);
+    COUNTERS_ADD(COUNTERS.palette_convert_ns, gcnllr_converted - gcnllr_convert);'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    text=once(text,'''    handle =
+        gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), GX_TF_RGBA8_PC,
+                                   {converted.data.data(), converted.data.size()}, false, "GX Static Palette Texture");''',
+        '''    handle =
+        gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), GX_TF_RGBA8_PC,
+                                   {converted.data.data(), converted.data.size()}, false, "GX Static Palette Texture");
+    COUNTERS_ADD(COUNTERS.palette_create_ns, gcnllr::gx_counters::now_ns() - gcnllr_converted);'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    text=once(text,'''  if (!obj.no_cache() && !tlut.no_cache()) {
+    store_cached_texture(obj, handle, tlut.tlutObjId, tlut.tlutDataVersion);
+  }''','''  if (!obj.no_cache() && !tlut.no_cache()) {
+    store_cached_texture(obj, handle, tlut.tlutObjId, tlut.tlutDataVersion);
+  } else {
+    COUNTERS_ADD(COUNTERS.palette_uncached);
+  }'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    text=once(text,'''    gfx::queue_palette_conv({''',
+        '''    COUNTERS_ADD(COUNTERS.dynamic_palette_conversions);
+    gfx::queue_palette_conv({'''.replace('COUNTERS_ADD',add).replace('COUNTERS',counters))
+    return text
+
+def compose_texture(text,root=None):
     text=once(text, '  for (u8 i = 0; i < g_gxState.numTexGens; ++i) {',
         '''  // Capture texgen count in a reserved shader-key byte. Disabled
   // texturing differs without texgens; worker compilation must use captured
@@ -432,19 +602,24 @@ def compose_texture(text):
       owned.format(),owned.mip_count(),&owned.texObjId,&owned.texDataVersion))owned.set_no_cache(false);
   const GXTexObj_& obj=owned;'''
         text=once(text,marker,replacement)
+    text=cache_palette_variants(instrument_texture_cache(text))
+    counters_header=('#include "'+(root/'gx_counters.hpp').as_posix()+'"\n') if root else '#include "gx_counters.hpp"\n'
     return '''// SPDX-License-Identifier: GPL-3.0-or-later
 // Pinned Aurora raw-renderer texture cache, bound to actual machine writers.
 #include "recomp.hpp"
+#include <list>
+#include <vector>
+#include <cstring>
 #include <memory>
 namespace aurora::gfx {struct TextureRef;}
 std::shared_ptr<aurora::gfx::TextureRef> gcnllr_aurora_retail_owned(const void*,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 std::shared_ptr<aurora::gfx::TextureRef> gcnllr_aurora_retail_owned_ci8(const GXTexObj_&, const GXTlutObj_&);
 extern "C" void gcnllr_aurora_retail_observe(const void*,uint32_t);
 extern "C" bool gcnllr_aurora_retail_texture(const void*,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t*,uint32_t*);
-'''+text
+'''+counters_header+text
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--source',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--root',type=Path,required=True);p.add_argument('--texture',action='store_true');p.add_argument('--packet-draw-state',action='store_true');p.add_argument('--draw-packet-header',type=Path);a=p.parse_args()
     a.out.parent.mkdir(parents=True,exist_ok=True)
     original=a.source.read_text(encoding='utf-8')
-    a.out.write_text(compose_texture(original) if a.texture else compose(original,a.root,a.packet_draw_state,a.draw_packet_header),encoding='utf-8')
+    a.out.write_text(compose_texture(original,a.root) if a.texture else compose(original,a.root,a.packet_draw_state,a.draw_packet_header),encoding='utf-8')

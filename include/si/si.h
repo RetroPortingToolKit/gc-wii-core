@@ -184,6 +184,52 @@ typedef struct {
 /* Level change on the SI->PI interrupt line (level: 1 assert, 0 deassert). */
 typedef void (*GcnSiIrqFn)(void* user, int level);
 
+/* ---- Command-buffer (TSTART) transfer wire time ----
+ * A TSTART transfer occupies the Joy Bus for its wire time: TSTART stays set
+ * (busy) and TCINT latches only when the reply's last bit has arrived.
+ * Times are guest core cycles (486 MHz, Dolphin SystemTimers ticks/s).
+ *
+ * Device ports (GcnSiDevices: linked Game Boy Advance handhelds) use
+ * Dolphin's GBA link timing, SI_Device.cpp:31-34 and :101-137
+ * (SIDevice_GetGBATransferTime): console bytes at GC_BITS_PER_SECOND=200000,
+ * handheld bytes at GBA_BITS_PER_SECOND=250000, plus the two stop bits
+ * GC_STOP_BIT_NS=6500 + GBA_STOP_BIT_NS=14000. Dolphin counts bytes per
+ * command; every command the handheld answers has exactly the COMCSR
+ * lengths used here (0x00/0xFF 1->3, 0x14 1->5, 0x15 5->1):
+ *   0x14 read : 1*8/200k + 5*8/250k + 20.5 us = 40 + 160 + 20.5 = 220.5 us
+ *   0x15 write: 5*8/200k + 1*8/250k + 20.5 us = 200 + 32 + 20.5 = 252.5 us
+ *   0x00/0xFF : 1*8/200k + 3*8/250k + 20.5 us = 40 +  96 + 20.5 = 156.5 us
+ * With the SDK's 60 us GBA delay (__GBA delay, OSMicrosecondsToTicks(60);
+ * SITransfer fires at XferTime[chan]+delay, and CompleteTransfer stamps
+ * XferTime at the TC interrupt) consecutive starts are >= 280.5 / 312.5 us.
+ *
+ * Standard controllers use the hardware bit time Dolphin's RunSIBuffer
+ * documents but does not model (SI.cpp:179-185): 4 us per bit, request and
+ * response each ending in a stop bit, (N*8+1 + M*8+1) * 4 us, controller
+ * processing time K unknown and taken as 0. 0x00 status 1->3: 136 us;
+ * 0x40 direct 3->8 and 0x41/0x42 origin 1->10: 360 us.
+ *
+ * Each transfer has two guest-time points: REQUEST ends when the console's
+ * request and its stop bit have reached the device (the device latches the
+ * request and starts its reply); REPLY ends when the reply's stop bit has
+ * reached the console (device end-of-transfer flags, TCINT). The host
+ * delivers time through gcn_si_advance and wakes at gcn_si_deadline; nothing
+ * waits in host time. A channel with no device at all answers at once, as
+ * SI_DeviceNull's RunBuffer -1 does in Dolphin (SI.cpp:187-193).
+ * Mid-transfer reads: SICOMCSR shows TSTART=1 with TCINT/COMERR as last
+ * acknowledged; SISR and the I/O buffer are unchanged until REPLY (Dolphin's
+ * GBA device writes its reply only in ReceiveResponse, SI_DeviceGBAEmu.cpp:
+ * 50-110). The beam poll runs independently of a transfer, as Dolphin's
+ * UpdateDevices (SI.cpp:505-552) never consults TSTART; device ports are not
+ * polled. A second TSTART restarts (see si_start_transfer). */
+#define GCN_SI_CORE_HZ            486000000ull
+#define GCN_SI_GC_BITS_PER_SECOND 200000ull   /* SI_Device.cpp:31 */
+#define GCN_SI_GBA_BITS_PER_SECOND 250000ull  /* SI_Device.cpp:32 */
+#define GCN_SI_GC_STOP_BIT_NS     6500ull     /* SI_Device.cpp:33 */
+#define GCN_SI_GBA_STOP_BIT_NS    14000ull    /* SI_Device.cpp:34 */
+#define GCN_SI_PAD_BIT_NS         4000ull     /* SI.cpp:183, 4 us per bit */
+enum { GCN_SI_XFER_IDLE = 0u, GCN_SI_XFER_REQUEST = 1u, GCN_SI_XFER_REPLY = 2u };
+
 typedef struct {
     GcnSiChannel ch[GCN_SI_CHANNELS];
     u32 poll;        /* SIPOLL   */
@@ -192,6 +238,16 @@ typedef struct {
     u32 exilk;       /* SIEXILK  */
     u8  iobuf[128];  /* SI I/O buffer for TSTART transfers          */
     int irq_level;   /* last SI->PI line level (edge detect for the ring) */
+    /* In-flight TSTART transfer (Dolphin's pending SITransferPending event).
+     * Guest state: saved and restored with the register file above. Channel
+     * and lengths are latched at TSTART; xfer_buf holds the latched request
+     * and, after REQUEST, the reply that lands in iobuf at REPLY. */
+    u64 now_cycles;  /* core clock last delivered by gcn_si_advance */
+    u64 xfer_start, xfer_turn, xfer_due;
+    u32 xfer_finish; /* device end-of-transfer code from the REQUEST point */
+    u8  xfer_stage, xfer_chan, xfer_device, xfer_result;
+    u32 xfer_tx, xfer_rx;
+    u8  xfer_buf[128];
     GcnSiIrqFn irq;  /* sink for the SI interrupt line (boot.c -> PI) */
     void*      irq_user;
     GcnSiPadInput input; /* debug-surface-injected report (see gcn_si_set_input) */
@@ -203,16 +259,36 @@ typedef struct {
 
 /* Optional command-driven devices. Host wiring is supplied by the caller
  * and never serialized with the SI register file. Lengths are in bytes
- * from the console perspective. A false result means no response. */
-typedef bool (*GcnSiTransferFn)(void* user, u32 port, u8* buffer, u32 out_size, u32 in_size);
+ * from the console perspective. `cycle` is the absolute core cycle of the
+ * point on the wire (see the wire-time doc above), never the host's later
+ * service time. `transfer` runs when the request has arrived: the device
+ * latches it, writes its reply in place and may store an end-of-transfer
+ * code in *finish; false means no response (COMERR + NOREP at REPLY).
+ * `finish` (optional) runs with that code when the reply has arrived. */
+typedef bool (*GcnSiTransferFn)(void* user, u32 port, u64 cycle, u8* buffer, u32 out_size, u32 in_size,
+                                u32* finish);
+typedef void (*GcnSiFinishFn)(void* user, u32 port, u64 cycle, u32 finish);
 typedef struct {
     GcnSiTransferFn transfer;
+    GcnSiFinishFn finish;
     void* user;
     u32 ports;
 } GcnSiDevices;
 
 void gcn_si_write_devices(GcnSi* si, u32 addr, u32 value, u8 size, const GcnSiDevices* devices);
 void gcn_si_beam_poll_devices(GcnSi* si, u32 halfline, int field, const GcnSiDevices* devices);
+/* Wire time of one transfer: total cycles, and *request (optional) the
+ * cycles until the request point. `device` selects the device-port rates. */
+u64  gcn_si_transfer_cycles(bool device, u32 out_size, u32 in_size, u64* request);
+/* Deliver the core clock (monotonic): records it as the start time of a
+ * later TSTART and runs every transfer point at or before `now`. */
+void gcn_si_advance(GcnSi* si, u64 now, const GcnSiDevices* devices);
+/* Cycles from `now` to the next transfer point; UINT64_MAX when idle, 1 when
+ * already due (the DI pending-read convention). */
+u64  gcn_si_deadline(const GcnSi* si, u64 now);
+/* LLE dispatch loop: gcn_si_advance on the registered instance, no devices
+ * (mirrors gcn_vi_tick's absolute running total). */
+void gcn_si_tick(u64 absolute_cycles);
 void gcn_si_init(GcnSi* si);
 /* Register the SI interrupt-line sink (boot.c trampoline into PI INT_CAUSE_SI). */
 void gcn_si_set_irq(GcnSi* si, GcnSiIrqFn fn, void* user);

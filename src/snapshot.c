@@ -311,6 +311,20 @@ static void write_si(SnapBuf* b, const GcnSi* si_in) {
     sb_put(b, si->iobuf, sizeof si->iobuf);
     sb_u32(b, (u32)si->irq_level);
     sb_u32(b, si->next_poll_halfline);
+    /* In-flight TSTART transfer (format 3): the pending SITransferPending
+     * event of Dolphin's DoState, with its latched request and staged reply. */
+    sb_u64(b, si->now_cycles);
+    sb_u64(b, si->xfer_start);
+    sb_u64(b, si->xfer_turn);
+    sb_u64(b, si->xfer_due);
+    sb_u32(b, si->xfer_finish);
+    sb_u8(b, si->xfer_stage);
+    sb_u8(b, si->xfer_chan);
+    sb_u8(b, si->xfer_device);
+    sb_u8(b, si->xfer_result);
+    sb_u32(b, si->xfer_tx);
+    sb_u32(b, si->xfer_rx);
+    sb_put(b, si->xfer_buf, sizeof si->xfer_buf);
 }
 
 /* PI: reg[0x40], intsr (the live interrupt-cause word). Caller must have
@@ -858,12 +872,23 @@ static void read_si(SnapCur* c, GcnSi* si) {
     u8 iobuf[128]; cr_bytes(c, iobuf, sizeof iobuf);
     u32 irq_level = cr_u32(c);
     u32 next_poll_halfline = cr_u32(c);
+    u64 now_cycles = cr_u64(c), xfer_start = cr_u64(c), xfer_turn = cr_u64(c), xfer_due = cr_u64(c);
+    u32 xfer_finish = cr_u32(c);
+    u8 xfer_stage = cr_u8(c), xfer_chan = cr_u8(c), xfer_device = cr_u8(c), xfer_result = cr_u8(c);
+    u32 xfer_tx = cr_u32(c), xfer_rx = cr_u32(c);
+    u8 xfer_buf[128]; cr_bytes(c, xfer_buf, sizeof xfer_buf);
     if (!si) return;
     for (u32 i = 0; i < GCN_SI_CHANNELS; i++) si->ch[i] = ch[i];
     si->poll = poll; si->comcsr = comcsr; si->sisr = sisr; si->exilk = exilk;
     memcpy(si->iobuf, iobuf, sizeof iobuf);
     si->irq_level = (int)irq_level;
     si->next_poll_halfline = next_poll_halfline;
+    si->now_cycles = now_cycles; si->xfer_start = xfer_start;
+    si->xfer_turn = xfer_turn; si->xfer_due = xfer_due; si->xfer_finish = xfer_finish;
+    si->xfer_stage = xfer_stage <= GCN_SI_XFER_REPLY ? xfer_stage : GCN_SI_XFER_IDLE;
+    si->xfer_chan = (u8)(xfer_chan & 3u); si->xfer_device = xfer_device; si->xfer_result = xfer_result;
+    si->xfer_tx = xfer_tx <= 128u ? xfer_tx : 128u; si->xfer_rx = xfer_rx <= 128u ? xfer_rx : 128u;
+    memcpy(si->xfer_buf, xfer_buf, sizeof xfer_buf);
     /* si->input intentionally untouched — GCN_SNAPSHOT_FLAG_SI_INPUT_RESET_
      * NEUTRAL: stays at gcn_si_init's power-on-neutral report. */
 }

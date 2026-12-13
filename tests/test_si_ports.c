@@ -4,9 +4,11 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
+/* A direct command, then the wire time (si.h) so its reply has landed. */
 static void direct(GcnSi* si, u32 port) {
     gcn_si_write(si, NULL, GCN_SI_BASE + GCN_SI_IOBUF, 0x40000000, 4);
     gcn_si_write(si, NULL, GCN_SI_BASE + GCN_SI_COMCSR, (port << 1) | GCN_SI_CSR_TSTART, 4);
+    gcn_si_advance(si, si->now_cycles + gcn_si_transfer_cycles(false, 128, 128, NULL), NULL);
 }
 
 int main(void) {

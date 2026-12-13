@@ -8,6 +8,7 @@
 #include "debug/rings.h"
 #endif
 
+#include <stdint.h>
 #include <string.h>
 
 void gcn_si_set_irq(GcnSi* si, GcnSiIrqFn fn, void* user) {
@@ -232,64 +233,143 @@ void gcn_si_beam_poll_devices(GcnSi* si, u32 half_line_count, int is_at_field_bo
         si->next_poll_halfline = half_line_count + GCN_SI_NUM_HALF_LINES_FOR_POLL;
 }
 
-/* Synchronous SI transfer (mirror of Dolphin RunSIBuffer, SI.cpp:146-201). The
- * IPL kicks a transfer by writing TSTART; the device answers immediately into
- * the I/O buffer and TCINT latches. Controller command/response bytes are from
- * SI_DeviceGCController.cpp; the pad state reflects the Observability
- * input-injection surface for the addressed channel. Exact command responses are validated against the extended
- * (post-sc) oracle. */
-static void si_run_buffer(GcnSi* si, const GcnSiDevices* devices) {
-    u32 chan = (si->comcsr & GCN_SI_CSR_CHANNEL) >> 1u;
-    GcnSiChannel* c = &si->ch[chan];
-
-    si->comcsr &= ~GCN_SI_CSR_TSTART;      /* completes synchronously */
-
-    const bool external = devices && (devices->ports & (1u << chan));
-    if (external && devices->transfer) {
-        u32 tx = (si->comcsr & GCN_SI_CSR_OUTLNGTH) >> 16;
-        u32 rx = (si->comcsr & GCN_SI_CSR_INLNGTH) >> 8;
-        if (devices->transfer(devices->user, chan, si->iobuf, tx ? tx : 128, rx ? rx : 128)) {
-            si->comcsr &= ~GCN_SI_CSR_COMERR;
-            si->comcsr |= GCN_SI_CSR_TCINT;
-            return;
-        }
-    }
-    if (external || !c->connected) {
-        /* No device: Dolphin's RunSIBuffer gets actual_response_length < 0, sets
-         * COMERR and calls SetNoResponse (SI.cpp:189-193) — latch NOREP here too,
-         * the same per-channel latch a beam poll sets (si_poll). */
-        si->comcsr |= GCN_SI_CSR_COMERR | GCN_SI_CSR_TCINT;
-        c->norep = 1;
-        return;
-    }
-
-    u8 cmd = si->iobuf[0];
-    switch (cmd) {
+/* Standard-controller reply, written in place over the latched request.
+ * Command/response bytes are from SI_DeviceGCController.cpp; the pad state
+ * reflects the Observability input-injection surface for the channel. Exact
+ * command responses are validated against the extended (post-sc) oracle. */
+static void si_pad_command(const GcnSi* si, u32 chan, u8* buf) {
+    switch (buf[0]) {
     case 0x00:                              /* CMD_STATUS */
     case 0xFF:                              /* CMD_RESET  */
         /* SI_GC_CONTROLLER = 0x09000000, high 3 bytes (SI_Device.cpp:92-99). */
-        si->iobuf[0] = 0x09; si->iobuf[1] = 0x00; si->iobuf[2] = 0x00;
+        buf[0] = 0x09; buf[1] = 0x00; buf[2] = 0x00;
         break;
     case 0x40: {                            /* CMD_DIRECT: 8-byte pad report */
         u32 hi, lo;
         si_pad_report(si, chan, &hi, &lo);   /* same report the VI poll deposits */
-        si->iobuf[0] = (u8)(hi >> 24); si->iobuf[1] = (u8)(hi >> 16);
-        si->iobuf[2] = (u8)(hi >> 8);  si->iobuf[3] = (u8)hi;
-        si->iobuf[4] = (u8)(lo >> 24); si->iobuf[5] = (u8)(lo >> 16);
-        si->iobuf[6] = (u8)(lo >> 8);  si->iobuf[7] = (u8)lo;
+        buf[0] = (u8)(hi >> 24); buf[1] = (u8)(hi >> 16);
+        buf[2] = (u8)(hi >> 8);  buf[3] = (u8)hi;
+        buf[4] = (u8)(lo >> 24); buf[5] = (u8)(lo >> 16);
+        buf[6] = (u8)(lo >> 8);  buf[7] = (u8)lo;
         break;
     }
     case 0x41:                              /* CMD_ORIGIN */
     case 0x42:                              /* CMD_RECALIBRATE: 10-byte centered origin */
-        memset(si->iobuf, 0, 10);
-        si->iobuf[2] = 0x80; si->iobuf[3] = 0x80;   /* stick X/Y centered */
-        si->iobuf[4] = 0x80; si->iobuf[5] = 0x80;   /* substick X/Y centered */
+        memset(buf, 0, 10);
+        buf[2] = 0x80; buf[3] = 0x80;       /* stick X/Y centered */
+        buf[4] = 0x80; buf[5] = 0x80;       /* substick X/Y centered */
         break;
     default:
         break;                              /* unknown command: leave buffer as-is */
     }
-    si->comcsr &= ~GCN_SI_CSR_COMERR;
+}
+
+u64 gcn_si_transfer_cycles(bool device, u32 out_size, u32 in_size, u64* request) {
+    u64 head, total;
+    if (device) {   /* SIDevice_GetGBATransferTime, SI_Device.cpp:101-137 */
+        head = (u64)out_size * 8u * GCN_SI_CORE_HZ / GCN_SI_GC_BITS_PER_SECOND;
+        const u64 tail = (u64)in_size * 8u * GCN_SI_CORE_HZ / GCN_SI_GBA_BITS_PER_SECOND;
+        const u64 stops = (GCN_SI_GC_STOP_BIT_NS + GCN_SI_GBA_STOP_BIT_NS) * GCN_SI_CORE_HZ / 1000000000ull;
+        total = head + tail + stops;
+        head += GCN_SI_GC_STOP_BIT_NS * GCN_SI_CORE_HZ / 1000000000ull;
+    } else {        /* (N*8+1 + M*8+1) * 4 us, SI.cpp:179-185 */
+        const u64 bit = GCN_SI_PAD_BIT_NS * GCN_SI_CORE_HZ / 1000000000ull;
+        head = ((u64)out_size * 8u + 1u) * bit;
+        total = head + ((u64)in_size * 8u + 1u) * bit;
+    }
+    if (request) *request = head;
+    return total;
+}
+
+/* TSTART: begin a transfer (mirror of Dolphin's TSTART handler + RunSIBuffer,
+ * SI.cpp:146-201 and :381-386). A TSTART while busy abandons the pending
+ * transfer and starts over, as Dolphin removes its pending event; the
+ * abandoned transfer never reaches REPLY. Channel and lengths are latched
+ * here (Dolphin re-reads them at completion; a mid-transfer CHANNEL write
+ * changes only the register). */
+static void si_start_transfer(GcnSi* si, const GcnSiDevices* devices) {
+    const u32 chan = (si->comcsr & GCN_SI_CSR_CHANNEL) >> 1u;
+    const u32 tx = (si->comcsr & GCN_SI_CSR_OUTLNGTH) >> 16;
+    const u32 rx = (si->comcsr & GCN_SI_CSR_INLNGTH) >> 8;
+    const bool external = devices && (devices->ports & (1u << chan));
+    si->xfer_stage = GCN_SI_XFER_IDLE;
+    if ((external && !devices->transfer) || (!external && !si->ch[chan].connected)) {
+        /* No device: Dolphin's RunSIBuffer gets actual_response_length < 0 at
+         * once, sets COMERR and calls SetNoResponse (SI.cpp:187-193) — latch
+         * NOREP here too, the same per-channel latch a beam poll sets. */
+        si->comcsr &= ~GCN_SI_CSR_TSTART;
+        si->comcsr |= GCN_SI_CSR_COMERR | GCN_SI_CSR_TCINT;
+        si->ch[chan].norep = 1;
+        return;
+    }
+    si->comcsr |= GCN_SI_CSR_TSTART;        /* busy until REPLY */
+    si->xfer_chan = (u8)chan;
+    si->xfer_device = external;
+    si->xfer_tx = tx ? tx : 128u;
+    si->xfer_rx = rx ? rx : 128u;
+    si->xfer_result = 0;
+    si->xfer_finish = 0;
+    memcpy(si->xfer_buf, si->iobuf, sizeof si->xfer_buf);
+    u64 request;
+    const u64 total = gcn_si_transfer_cycles(external, si->xfer_tx, si->xfer_rx, &request);
+    si->xfer_start = si->now_cycles;
+    si->xfer_turn = si->now_cycles + request;
+    si->xfer_due = si->now_cycles + total;
+    si->xfer_stage = GCN_SI_XFER_REQUEST;
+}
+
+/* REQUEST point: the device has the request and prepares its reply. */
+static void si_transfer_request(GcnSi* si, const GcnSiDevices* devices) {
+    const u32 chan = si->xfer_chan;
+    if (si->xfer_device)
+        si->xfer_result = devices && devices->transfer &&
+            devices->transfer(devices->user, chan, si->xfer_turn, si->xfer_buf, si->xfer_tx, si->xfer_rx,
+                              &si->xfer_finish);
+    else if ((si->xfer_result = si->ch[chan].connected) != 0)
+        si_pad_command(si, chan, si->xfer_buf);
+    si->xfer_stage = GCN_SI_XFER_REPLY;
+}
+
+/* REPLY point: the reply is in the I/O buffer and TCINT latches; a device
+ * that did not answer gives COMERR + NOREP, as before. */
+static void si_transfer_complete(GcnSi* si, const GcnSiDevices* devices) {
+    const u32 chan = si->xfer_chan;
+    si->xfer_stage = GCN_SI_XFER_IDLE;
+    si->comcsr &= ~GCN_SI_CSR_TSTART;
+    if (si->xfer_result) {
+        memcpy(si->iobuf, si->xfer_buf, si->xfer_rx);
+        si->comcsr &= ~GCN_SI_CSR_COMERR;
+        if (si->xfer_device && devices && devices->finish)
+            devices->finish(devices->user, chan, si->xfer_due, si->xfer_finish);
+    } else {
+        si->comcsr |= GCN_SI_CSR_COMERR;
+        si->ch[chan].norep = 1;
+    }
     si->comcsr |= GCN_SI_CSR_TCINT;
+    si_update_interrupts(si);
+}
+
+void gcn_si_advance(GcnSi* si, u64 now, const GcnSiDevices* devices) {
+    if (now > si->now_cycles) si->now_cycles = now;
+    while (si->xfer_stage != GCN_SI_XFER_IDLE) {
+        if (si->xfer_stage == GCN_SI_XFER_REQUEST) {
+            if (si->xfer_turn > si->now_cycles) return;
+            si_transfer_request(si, devices);
+        } else {
+            if (si->xfer_due > si->now_cycles) return;
+            si_transfer_complete(si, devices);
+        }
+    }
+}
+
+u64 gcn_si_deadline(const GcnSi* si, u64 now) {
+    if (si->xfer_stage == GCN_SI_XFER_IDLE) return UINT64_MAX;
+    const u64 at = si->xfer_stage == GCN_SI_XFER_REQUEST ? si->xfer_turn : si->xfer_due;
+    return at > now ? at - now : 1u;
+}
+
+void gcn_si_tick(u64 absolute_cycles) {
+    if (s_si) gcn_si_advance(s_si, absolute_cycles, NULL);
 }
 
 u32 gcn_si_read(void* user, CPUState* cpu, u32 addr, u8 size) {
@@ -382,10 +462,10 @@ void gcn_si_write_devices(GcnSi* si, u32 addr, u32 value, u8 size, const GcnSiDe
         if (value & GCN_SI_CSR_TCINT) si->comcsr &= ~GCN_SI_CSR_TCINT;  /* W1C ack */
         /* RDSTINT is derived from RDST, not stored — its write-1 ack is absorbed
          * by recomputation on the next read (SI.cpp:375-378). */
-        if (value & GCN_SI_CSR_TSTART) {
-            si->comcsr |= GCN_SI_CSR_TSTART;
-            si_run_buffer(si, devices);          /* completes synchronously, latches TCINT */
-        }
+        /* TSTART is a status bit: a COMCSR write without it never clears a
+         * transfer in flight (SI.cpp:364-391 keeps m_com_csr.TSTART). */
+        if (value & GCN_SI_CSR_TSTART)
+            si_start_transfer(si, devices);      /* busy; TCINT latches at REPLY */
         /* Mask/ack changes and a completed transfer's TCINT all move the line
          * (SI.cpp CSR write handler ends in UpdateInterrupts:390). */
         si_update_interrupts(si);

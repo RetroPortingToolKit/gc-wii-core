@@ -656,6 +656,28 @@ string(REPLACE "${_gcnllr_owned_tail}"
   _gcnllr_draw "${_gcnllr_draw}")
 string(PREPEND _gcnllr_draw "#include \"${CMAKE_CURRENT_LIST_DIR}/owned_texture.hpp\"\n#include <stdexcept>\n")
 string(PREPEND _gcnllr_draw "#include \"${CMAKE_CURRENT_LIST_DIR}/texture_encode.hpp\"\n")
+# Always-on split of the eager EFB texture-copy materialization: segment
+# submit, GPU readback wait and CPU tile encode. Same calls, same order.
+gcnllr_draw_packet_replace(_gcnllr_draw [=[  if (!gfx::segment_frame())
+    return {};
+  const auto rgba = gfx::read_texture_rgba8(texture);
+  return gcnllr::encode_native_copy(cmd.format, cmd.destination_width,
+      cmd.destination_height, rgba, texture->size.width, texture->size.height);]=]
+  [=[  namespace counted = gcnllr::gx_counters;
+  const auto segment_begin = counted::now_ns();
+  if (!gfx::segment_frame())
+    return {};
+  const auto wait_begin = counted::now_ns();
+  const auto rgba = gfx::read_texture_rgba8(texture);
+  const auto encode_begin = counted::now_ns();
+  auto encoded = gcnllr::encode_native_copy(cmd.format, cmd.destination_width,
+      cmd.destination_height, rgba, texture->size.width, texture->size.height);
+  const auto encode_end = counted::now_ns();
+  counted::add(counted::counters.copy_segment_ns, wait_begin - segment_begin);
+  counted::add(counted::counters.copy_wait_ns, encode_begin - wait_begin);
+  counted::add(counted::counters.copy_encode_ns, encode_end - encode_begin);
+  return encoded;]=])
+string(PREPEND _gcnllr_draw "#include \"${CMAKE_CURRENT_LIST_DIR}/gx_counters.hpp\"\n")
 include("${CMAKE_CURRENT_LIST_DIR}/adapt_resident_draw.cmake")
 set(_gcnllr_draw_path "${CMAKE_BINARY_DIR}/gcnllr-services/adapted/gxcore_draw.cpp")
 file(CONFIGURE OUTPUT "${_gcnllr_draw_path}" CONTENT "${_gcnllr_draw}" @ONLY)
@@ -678,7 +700,10 @@ endif()
 string(SUBSTRING "${_gcnllr_texture}" 0 ${_gcnllr_readback_first} _gcnllr_texture_before)
 string(SUBSTRING "${_gcnllr_texture}" ${_gcnllr_readback_last} -1 _gcnllr_texture_after)
 set(_gcnllr_texture "${_gcnllr_texture_before}${_gcnllr_texture_after}")
-string(PREPEND _gcnllr_texture "#include \"${CMAKE_CURRENT_LIST_DIR}/hitch_sink.hpp\"\n")
+string(PREPEND _gcnllr_texture "#include \"${CMAKE_CURRENT_LIST_DIR}/hitch_sink.hpp\"\n#include \"${CMAKE_CURRENT_LIST_DIR}/gx_counters.hpp\"\n")
+# Always-on byte count of every static/dynamic texture upload (both mip loops).
+gcnllr_draw_packet_replace(_gcnllr_texture "    offset += dataSize;"
+  "    gcnllr::gx_counters::add(gcnllr::gx_counters::counters.upload_bytes, dataSize);\n    offset += dataSize;")
 gcnllr_draw_packet_replace(_gcnllr_texture
   "                                    bool tlut, const char* label) noexcept {"
   "                                    bool tlut, const char* label) noexcept {\n  gcnllr::hitch::Span hitch(GCN_HITCH_TEXTURE_UPLOAD);")

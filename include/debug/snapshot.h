@@ -52,7 +52,7 @@ extern "C" {
 
 #define GCN_SNAPSHOT_MAGIC           0x474E4353u  /* "GCNS" little-endian-in-file */
 /* Version 2 retains both independent BP TEV register/konst banks. */
-#define GCN_SNAPSHOT_FORMAT_VERSION  2u
+#define GCN_SNAPSHOT_FORMAT_VERSION  3u  /* 3: SI in-flight TSTART transfer */
 #define GCN_SNAPSHOT_COMMIT_LEN      64u
 
 /* Iteration-tier liberties recorded in the header per the spec's "Validation

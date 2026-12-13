@@ -97,6 +97,7 @@ typedef struct {
     uint16_t x,y;
 } GcnllrNativeGxPointer;
 
+#define GCNLLR_NATIVE_GX_TEXTURE_MISS_KINDS 6
 typedef struct {
     uint64_t fifo_bytes, draws, display_copies, texture_copies, readback_ns;
     uint32_t failed, quit;
@@ -108,6 +109,19 @@ typedef struct {
     uint64_t resident_textures,resident_texture_hits,resident_texture_materializations;
     uint64_t resident_texture_incompatible;
     GcnllrNativeGxPointer pointer;
+    /* Always-on cumulative work counters (native/gx/gx_counters.hpp). Miss
+     * slots: no identity, new object, no handle, texture data version, TLUT
+     * object, TLUT data version. A renderer without them leaves zeros. */
+    uint64_t palette_hits,palette_misses[GCNLLR_NATIVE_GX_TEXTURE_MISS_KINDS],palette_uncached;
+    uint64_t palette_conversions,palette_convert_ns,palette_create_ns;
+    uint64_t static_texture_hits,static_texture_misses[GCNLLR_NATIVE_GX_TEXTURE_MISS_KINDS];
+    uint64_t static_texture_uncached,static_texture_creates,static_texture_create_ns;
+    uint64_t dynamic_palette_conversions,texture_upload_bytes;
+    /* Texture copies by provider path, and their host sub-times: eager =
+     * resolve + segment + readback wait + encode + guest RAM write; owned =
+     * GPU capture only. readback_ns includes the eager segment+wait+encode. */
+    uint64_t eager_texture_copies,owned_texture_copies;
+    uint64_t copy_resolve_ns,copy_segment_ns,copy_wait_ns,copy_encode_ns,copy_write_ns,owned_copy_capture_ns;
 } GcnllrNativeGxStatus;
 typedef struct {
     uint32_t abi;
