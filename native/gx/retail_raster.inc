@@ -26,9 +26,39 @@ extern "C" void gcnllr_aurora_retail_view_framing(float scale,float anchor_x,flo
     machine_raster_dirty=true;
 }
 
+// GX clears can write depth through the last TEV stage with ZT_REPLACE.
+// A single solid Z24X8 tile has one depth regardless of UV. Set both
+// viewport endpoints to it so clipping still uses the original projection.
+// Read the current tile on each such draw: RAM can change without BP writes.
+static u32 texture_physical_base(u32 reg);
+static std::optional<float> machine_constant_depth() {
+    const auto& bp=g_gxState.bpRegCache;
+    if((bp[0xf5]&15u)!=10u || g_gxState.zCompLocBeforeTex)return {};
+    const u32 last=(bp[0]>>10)&15u;
+    const u32 order=bp[0x28+last/2]>>((last&1u)*12);
+    if(!(order&0x40u))return {};
+    const u32 unit=order&7u;
+    const u32 bank=(unit&3u)+(unit>=4 ? 0x20u : 0u);
+    // One 4x4 RGBA8 tile, no mipmap sampling, identity texture swap.
+    if((bp[0x88+bank]&0xffffffu)!=0x600c03u || (bp[0x80+bank]&0x60u))return {};
+    const u32 swap=(bp[0xc1+2*last]>>2)&3u;
+    if((bp[0xf6+2*swap]&15u)!=4u || (bp[0xf7+2*swap]&15u)!=14u)return {};
+    const void* data=nullptr;
+    u32 available=0;
+    if(!recomp::resolve_guest_address(texture_physical_base(bp[0x94+bank]),64,
+        recomp::AddressSpace::Physical,recomp::ResourceKind::Texture,&data,&available))return {};
+    gcnllr_aurora_retail_observe(data,64);
+    const auto* tile=static_cast<const u8*>(data);
+    for(unsigned i=2;i<32;i+=2)
+        if(tile[i+1]!=tile[1] || tile[32+i]!=tile[32] || tile[33+i]!=tile[33])return {};
+    const u32 depth=(u32(tile[1])<<16)|(u32(tile[32])<<8)|tile[33];
+    return float((depth+bp[0xf4])&0xffffffu)/16777215.f;
+}
+
 static void machine_raster() {
     if(!machine_viewport_valid || !machine_projection_valid)return;
-    if(!machine_raster_dirty) {
+    const auto depth=machine_constant_depth();
+    if(!machine_raster_dirty && !depth) {
         // Typed host draws share the command encoder but own their raster.
         // The original machine inputs did not change, so restore the already
         // derived raster rather than leaving a native GUI/J3D viewport active.
@@ -36,7 +66,8 @@ static void machine_raster() {
         if(g_gxState.logicalScissor!=machine_raster_scissor)set_logical_scissor(machine_raster_scissor);
         return;
     }
-    machine_raster_dirty=false;
+    // A draw following ZT_REPLACE must restore the XF viewport.
+    machine_raster_dirty=depth.has_value();
     const auto& bp=g_gxState.bpRegCache;
     const auto origin=gcnllr::raster_origin(machine_viewport,bp[0x20],bp[0x21],bp[0x59]);
     float projection[4][4],viewport[6];
@@ -73,8 +104,8 @@ static void machine_raster() {
     clip(top,bottom,480,machine_ui_scale_y,machine_ui_anchor_y,ui_top,ui_bottom);
     set_logical_scissor({ui_left,ui_top,ui_right-ui_left,ui_bottom-ui_top});
     set_logical_viewport({0,0,640,480,
-        gcnllr::normalized_viewport_depth(machine_viewport[5]-machine_viewport[2]),
-        gcnllr::normalized_viewport_depth(machine_viewport[5])});
+        depth.value_or(gcnllr::normalized_viewport_depth(machine_viewport[5]-machine_viewport[2])),
+        depth.value_or(gcnllr::normalized_viewport_depth(machine_viewport[5]))});
     machine_raster_viewport=g_gxState.logicalViewport;
     machine_raster_scissor=g_gxState.logicalScissor;
     g_gxState.stateDirty=true;
