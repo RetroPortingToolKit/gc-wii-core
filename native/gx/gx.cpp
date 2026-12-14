@@ -912,11 +912,29 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
     sink->memory_boundary();
     ++state.texture_copies;
 }
+/* A title-set presentation map from the guest's texture-copy x coordinates
+ * to EFB columns (x' = ax*x + bx), for 2D effects a title draws in a
+ * horizontally widened space whose copies must stay aligned with their
+ * redraws. The destination keeps its size; the source span is resampled.
+ * Identity unless a title scope is open. Display copies are never mapped. */
+float copy_view_ax=1.f,copy_view_bx=0.f;
+gxruntime::gxcore::EfbCopyCommand mapped_copy(const gxruntime::gxcore::EfbCopyCommand& command) {
+    auto mapped=command;
+    const float x0=copy_view_ax*float(command.src_x)+copy_view_bx;
+    const float x1=copy_view_ax*float(command.src_x+command.width)+copy_view_bx;
+    const long left=std::clamp(std::lround(x0),0L,1023L);
+    const long right=std::clamp(std::lround(x1),left+1L,1024L);
+    mapped.src_x=uint32_t(left);mapped.width=uint32_t(right-left);
+    return mapped;
+}
 void copy(const gxruntime::gxcore::EfbCopyCommand& command,void*) {
     Measure measurement(copy_cost);
     if (command.clear) ++efb_generation;
     if (command.format==0xFu) { display_readback(command); return; }
-    texture_copy(command,(sink->bp[0x4D]&0x3FFu)<<5);
+    if (copy_view_ax!=1.f || copy_view_bx!=0.f)
+        texture_copy(mapped_copy(command),(sink->bp[0x4D]&0x3FFu)<<5);
+    else
+        texture_copy(command,(sink->bp[0x4D]&0x3FFu)<<5);
 }
 /* Host render identity, settled when the renderer starts (both the new and
  * the retained-host path) and read by any thread through this lock. */
@@ -1867,6 +1885,17 @@ extern "C" GCNLLR_EXPORT int gcnllr_native_gx_ui_transform(float sx,float sy,flo
     return 1;
 #else
     (void)sx;(void)sy;(void)ax;(void)ay;return 0;
+#endif
+}
+
+extern "C" GCNLLR_EXPORT int gcnllr_native_gx_copy_view(float ax,float bx) {
+#if GCNLLR_RETAIL_PIPELINE
+    if(!std::isfinite(ax) || !std::isfinite(bx) || ax<=0.f || !retail_active || !frontend || !flush_commands())return 0;
+    flush_geometry();
+    copy_view_ax=ax;copy_view_bx=bx;
+    return 1;
+#else
+    (void)ax;(void)bx;return 0;
 #endif
 }
 
