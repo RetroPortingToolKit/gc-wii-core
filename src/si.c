@@ -34,37 +34,39 @@ void gcn_si_debug_schedule_state(u64* field,u32* pending,u64* applied) {
     *field=s_input_field;*pending=s_input_count;*applied=s_inputs_applied;
 }
 
-/* Standard-controller pad report (SI_DeviceGCController.cpp:168-236, reporting
- * mode 3 = the power-on default, SI_DeviceGCController.h). MapPadStatus packs
- * the high word as (button|PAD_USE_ORIGIN)<<16 | stickX<<8 | stickY —
- * PAD_USE_ORIGIN (0x0080) is ORed in unconditionally and coexists with every
- * real button bit, never gated by one; mode-3 GetData packs the low word as
- * substickX<<24 | substickY<<16 | triggerLeft<<8 | triggerRight. Single source
- * for both the polled channel registers and the CMD_DIRECT buffer so they
- * cannot drift. Reads the selected port's state — neutral at init
- * (buttons=0, sticks centered 0x80, triggers 0) until the debug-surface
- * set_input command (or a live client) changes it.
- *
- * !!! KNOWN GAP (unresolved, 2026-07-11 M3 session) !!!
- * In the IPL Calendar edit UI, ONLY the analog stick edits values; injected
- * D-pad / C-stick / trigger / X/Y/Z state was observed completely inert at the
- * value-editing level (dozens of controlled holds; the SI ring confirmed every
- * injected bit propagates into this report correctly). We BELIEVE that is the
- * real IPL behavior (its Adjust screen says "Select: [stick glyph]"), but it
- * has NOT been cross-checked by driving the same UI in Dolphin with a real
- * pad. If real hardware/Dolphin DOES respond to the D-pad there, the suspect
- * is this report — most likely the reporting MODE (we hardwire mode 3; the
- * IPL may set a different mode via SI_DIRECT/SIPOLL and expect a different
- * byte layout, SI_DeviceGCController.cpp:168-236 switch) or ORIGIN handling
- * (CMD_ORIGIN returns centered constants; a real pad returns calibration the
- * PAD lib subtracts). Cross-check before building anything on stick-only
- * assumptions. */
+/* The standard controller keeps buttons and main stick in the high word.
+ * The selected report format shares four bytes between C-stick, triggers
+ * and A/B pressure (SI_DeviceGCController.cpp, GetData). Digital face
+ * buttons supply released/full pressure. Both direct and beam reads use
+ * the mode latched for this port. */
 static void si_pad_report(const GcnSi* si, u32 port, u32* hi, u32* lo) {
     const GcnSiPadInput* in = port == 0 ? &si->input : &si->other_inputs[port - 1];
+    const u32 cx = in->substick_x, cy = in->substick_y;
+    const u32 l = in->trigger_l, r = in->trigger_r;
+    const u32 a = (in->buttons & GCN_SI_PAD_A) ? 255u : 0u;
+    const u32 b = (in->buttons & GCN_SI_PAD_B) ? 255u : 0u;
+    const u32 c4 = (cx & 0xf0u) | (cy >> 4);
+    const u32 lr4 = (l & 0xf0u) | (r >> 4);
+    const u32 ab4 = (a & 0xf0u) | (b >> 4);
     *hi = (u32)in->stick_y | ((u32)in->stick_x << 8) |
           (((u32)in->buttons | GCN_SI_PAD_USE_ORIGIN) << 16);
-    *lo = (u32)in->trigger_r | ((u32)in->trigger_l << 8) |
-          ((u32)in->substick_y << 16) | ((u32)in->substick_x << 24);
+    switch (si->ch[port].mode) {
+    case 1:
+        *lo = (c4 << 24) | (l << 16) | (r << 8) | ab4;
+        break;
+    case 2:
+        *lo = (c4 << 24) | (lr4 << 16) | (a << 8) | b;
+        break;
+    case 3:
+        *lo = (cx << 24) | (cy << 16) | (l << 8) | r;
+        break;
+    case 4:
+        *lo = (cx << 24) | (cy << 16) | (a << 8) | b;
+        break;
+    default: /* 0, 5, 6, 7 */
+        *lo = (cx << 24) | (cy << 16) | (lr4 << 8) | ab4;
+        break;
+    }
 }
 
 /* One VI-scheduled SI poll (SI.cpp UpdateDevices:529-548): each connected
@@ -472,13 +474,17 @@ void gcn_si_write_devices(GcnSi* si, u32 addr, u32 value, u8 size, const GcnSiDe
         return;
     case GCN_SI_SISR:
         /* Error bits are write-1-to-clear; NOREP is the same W1C shape but
-         * lives per-channel (SI.cpp:398-433) rather than in si->sisr. WR
-         * triggers per-channel SendCommand (mode/rumble) and self-clears. The
-         * IPL boot path does not use WR yet, so we clear it and defer
-         * SendCommand until the oracle shows it. */
+         * lives per-channel. WR sends each channel its direct command.
+         * A write while polling is enabled controls the motor only. */
         si->sisr &= ~(value & 0x0FFFFFFFu);
-        for (u32 n = 0; n < GCN_SI_CHANNELS; n++)
-            if (value & GCN_SI_NOREP_BIT(n)) si->ch[n].norep = 0;
+        for (u32 n = 0; n < GCN_SI_CHANNELS; n++) {
+            GcnSiChannel* ch = &si->ch[n];
+            if (value & GCN_SI_NOREP_BIT(n)) ch->norep = 0;
+            if ((value & GCN_SI_SR_WR) && !(si->poll & (0x80u >> n)) &&
+                !(devices && (devices->ports & (1u << n))) && ch->connected &&
+                ((ch->out >> 16) & 0xffu) == 0x40u)
+                ch->mode = (u8)((ch->out >> 8) & 7u);
+        }
         si_update_interrupts(si);       /* SI.cpp:355 SISR write -> UpdateInterrupts */
         return;
     case GCN_SI_EXILK: si->exilk = value; return;

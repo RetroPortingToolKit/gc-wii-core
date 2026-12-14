@@ -154,8 +154,7 @@ typedef struct CPUState CPUState;
 /* Injectable pad state for one GameCube controller.
  * Defaults to the power-on-neutral report: no buttons, sticks centered,
  * triggers released (GCPadStatus.h MAIN/C_STICK_CENTER = 0x80). si_pad_report
- * packs these into the SI_DeviceGCController mode-3 hi/lo words exactly as
- * MapPadStatus/GetData do (SI_DeviceGCController.cpp:178-236). */
+ * packs these according to the per-port report mode (default 3). */
 typedef struct {
     u16 buttons;      /* raw GCN_SI_PAD_* bits, no PAD_USE_ORIGIN (added at report time) */
     u8  stick_x;      /* main stick X, default 0x80 (centered)       */
