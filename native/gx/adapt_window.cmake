@@ -677,6 +677,69 @@ gcnllr_draw_packet_replace(_gcnllr_draw [=[  if (!gfx::segment_frame())
   counted::add(counted::counters.copy_wait_ns, encode_begin - wait_begin);
   counted::add(counted::counters.copy_encode_ns, encode_end - encode_begin);
   return encoded;]=])
+# A texture copy that clears (GXCopyTex(dest, GX_TRUE)) clears only its source
+# rectangle on hardware. The donor's resolve starts the next pass with a
+# load-op clear of the whole EFB, which is the same only for a full-frame
+# copy. Super Mario Sunshine's wipes copy 48x48 and 64x64 tiles with a clear
+# and draw each back at once (hx_wiper.c __Hx_FrBufferMorf, Hx_Test5): the
+# whole-EFB clear left a black screen around the last tile. A partial copy
+# now clears its rectangle with the machine clear draw the display-copy path
+# already uses (gpu_bridge.cpp record_copy_clear).
+gcnllr_draw_packet_replace(_gcnllr_draw [=[  gfx::resolve_pass(it->second, srcRect, cmd.clear && cmd.color_update,
+                    cmd.clear && cmd.alpha_update,
+                    cmd.clear && cmd.depth_update,
+                    Vec4<float>{static_cast<float>(cmd.clear_r) / 255.f,
+                                static_cast<float>(cmd.clear_g) / 255.f,
+                                static_cast<float>(cmd.clear_b) / 255.f,
+                                static_cast<float>(cmd.clear_a) / 255.f},
+                    clearDepthValue, fmt);
+}]=]
+  [=[  const bool clearColor = cmd.clear && cmd.color_update;
+  const bool clearAlpha = cmd.clear && cmd.alpha_update;
+  const bool clearDepth = cmd.clear && cmd.depth_update;
+  const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
+  const bool wholeTarget = srcRect.x <= 0 && srcRect.y <= 0 &&
+      int64_t(srcRect.x) + srcRect.width >= int64_t(targetWidth) &&
+      int64_t(srcRect.y) + srcRect.height >= int64_t(targetHeight);
+  const Vec4<float> clearColorValue{static_cast<float>(cmd.clear_r) / 255.f,
+                                    static_cast<float>(cmd.clear_g) / 255.f,
+                                    static_cast<float>(cmd.clear_b) / 255.f,
+                                    static_cast<float>(cmd.clear_a) / 255.f};
+  if (wholeTarget || !(clearColor || clearAlpha || clearDepth)) {
+    gfx::resolve_pass(it->second, srcRect, clearColor, clearAlpha, clearDepth,
+                      clearColorValue, clearDepthValue, fmt);
+    return;
+  }
+  gfx::resolve_pass(it->second, srcRect, false, false, false, clearColorValue, clearDepthValue, fmt);
+  gcnllr_copy_clear_rect(srcRect, clearColor, clearAlpha, clearDepth,
+                         wgpu::Color{clearColorValue.x(), clearColorValue.y(),
+                                     clearColorValue.z(), clearColorValue.w()},
+                         clearDepthValue);
+}]=])
+gcnllr_draw_packet_replace(_gcnllr_draw "bool g_capturingOwnedTexture = false;\n"
+  [=[static void gcnllr_copy_clear_rect(ClipRect rect, bool color, bool alpha, bool depth,
+                                   wgpu::Color value, float z) {
+  static std::array<wgpu::RenderPipeline, 8> pipelines;
+  static uint32_t samples = 0, generation = UINT32_MAX;
+  if (samples != webgpu::g_graphicsConfig.msaaSamples || generation != pipeline_cache_generation()) {
+    pipelines = {};
+    samples = webgpu::g_graphicsConfig.msaaSamples;
+    generation = pipeline_cache_generation();
+  }
+  auto& pipeline = pipelines[unsigned(color) | unsigned(alpha) * 2u | unsigned(depth) * 4u];
+  if (!pipeline)
+    pipeline = clear::create_pipeline({.msaaSamples = samples, .clearColor = color,
+                                       .clearAlpha = alpha, .clearDepth = depth});
+  gfx::machine_copy_clear(pipeline, rect, value, z);
+}
+bool g_capturingOwnedTexture = false;
+]=])
+# machine_copy_clear is defined in the adapted common.cpp (namespace aurora::gfx).
+string(PREPEND _gcnllr_draw [=[#include "clear.hpp"
+namespace aurora::gfx {
+void machine_copy_clear(const wgpu::RenderPipeline& pipeline, ClipRect rect, wgpu::Color color, float depth);
+} // namespace aurora::gfx
+]=])
 string(PREPEND _gcnllr_draw "#include \"${CMAKE_CURRENT_LIST_DIR}/gx_counters.hpp\"\n")
 include("${CMAKE_CURRENT_LIST_DIR}/adapt_resident_draw.cmake")
 set(_gcnllr_draw_path "${CMAKE_BINARY_DIR}/gcnllr-services/adapted/gxcore_draw.cpp")
