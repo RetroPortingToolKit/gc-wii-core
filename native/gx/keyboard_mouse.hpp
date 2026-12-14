@@ -21,6 +21,15 @@ enum Action {
     MenuConfirm, MenuBack, BoostBall, PowerBomb, ActionCount,
 };
 
+// Stable wire order for titles that handle relative aim in a native hook.
+// Buttons and analog pressures still go through the selected pad port.
+enum PadAction {
+    MoveUp, MoveDown, MoveLeft, MoveRight, ButtonA, ButtonB, ButtonX, ButtonY,
+    ButtonZ, Start, LeftPress, RightPress, LeftSoft, RightSoft, Confirm, Cancel,
+    AimModifier, PadActionCount
+};
+static_assert(int(PadActionCount) <= int(ActionCount));
+
 struct Binding {
     enum Device { None, Key, Mouse } device = None;
     int code = 0;
@@ -166,6 +175,7 @@ struct Settings {
     int sensitivity = default_sensitivity;
     bool invert_y = false;
     Bindings bindings = default_bindings();
+    bool pad_layout = false;
 
     bool load(std::istream& stream) {
         Settings parsed;
@@ -183,6 +193,29 @@ struct Settings {
                     break;
                 }
                 return false;
+            }
+            if (i == 0 && (text == "pad-v1" || text == "pad-v2")) {
+                const bool old_layout = text == "pad-v1";
+                parsed.bindings = {};
+                for (int j = 0; j < (old_layout ? AimModifier : PadActionCount); ++j)
+                    if (!(stream >> text) || !parse_bindings(text, parsed.bindings[j]))
+                        return false;
+                if (old_layout && pad_layout) {
+                    // Keep all saved buttons. Only add unassigned defaults for the new action.
+                    for (auto binding : bindings[AimModifier]) {
+                        if (binding.device == Binding::None) continue;
+                        bool taken = false;
+                        for (int j = 0; j < AimModifier; ++j)
+                            for (auto b : parsed.bindings[j])
+                                taken |= b.device == binding.device && b.code == binding.code;
+                        if (!taken)
+                            for (auto& b : parsed.bindings[AimModifier])
+                                if (b.device == Binding::None) { b = binding; break; }
+                    }
+                }
+                parsed.pad_layout = true;
+                *this = parsed;
+                return true;
             }
             if (i == BoostBall && text == "bindings-v2") {
                 legacy = had_menu_version = true;
@@ -220,6 +253,12 @@ struct Settings {
 
     void write(std::ostream& stream) const {
         stream << sensitivity << ' ' << invert_y;
+        if (pad_layout) {
+            stream << " pad-v2";
+            for (int j = 0; j < PadActionCount; ++j)
+                stream << ' ' << encode_bindings(bindings[j]);
+            return;
+        }
         for (const auto& binding : bindings)
             stream << ' ' << encode_bindings(binding);
         stream << " bindings-v4";
