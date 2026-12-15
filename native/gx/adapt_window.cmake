@@ -716,10 +716,18 @@ gcnllr_draw_packet_replace(_gcnllr_draw [=[  gfx::resolve_pass(it->second, srcRe
                                      clearColorValue.z(), clearColorValue.w()},
                          clearDepthValue);
 }]=])
+# Drop the device references during GX shutdown. On Windows a function-local
+# static destructor can run after the shader compiler has torn down its TLS.
+gcnllr_draw_packet_replace(_gcnllr_draw "void shutdown() {\n"
+  [=[static std::array<wgpu::RenderPipeline, 8> g_copyClearPipelines;
+
+void shutdown() {
+  g_copyClearPipelines = {};
+]=])
 gcnllr_draw_packet_replace(_gcnllr_draw "bool g_capturingOwnedTexture = false;\n"
   [=[static void gcnllr_copy_clear_rect(ClipRect rect, bool color, bool alpha, bool depth,
                                    wgpu::Color value, float z) {
-  static std::array<wgpu::RenderPipeline, 8> pipelines;
+  auto& pipelines = g_copyClearPipelines;
   static uint32_t samples = 0, generation = UINT32_MAX;
   if (samples != webgpu::g_graphicsConfig.msaaSamples || generation != pipeline_cache_generation()) {
     pipelines = {};
