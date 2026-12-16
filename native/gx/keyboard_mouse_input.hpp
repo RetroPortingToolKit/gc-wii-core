@@ -38,7 +38,7 @@ public:
         const auto buttons = window ? SDL_GetMouseState(nullptr, nullptr) : 0;
         const bool click = (buttons & SDL_BUTTON_LMASK) != 0;
         const bool escape = keys && keys[SDL_SCANCODE_ESCAPE];
-        const bool menu_toggle = escape && !escape_down_ && (remaining_polls_ || settings_open_);
+        const bool menu_toggle = escape && !escape_down_ && (remaining_polls_ || captured_ || settings_open_);
         escape_down_ = escape;
         if (menu_toggle)
             settings_open_ = !settings_open_;
@@ -61,9 +61,15 @@ public:
         const bool can_capture = window && keys && remaining_polls_ && !keys[SDL_SCANCODE_ESCAPE];
         if (!can_capture) {
             const bool in_menu = remaining_polls_ == 0;
-            if (captured_ && window)
-                SDL_SetWindowRelativeMouseMode(window, false);
-            captured_ = false;
+            // Pointer games can stop polling for entire scenes. Keep the
+            // cursor locked but discard movement until the pointer returns.
+            if (captured_ && keep_capture_ && in_menu && window && keys && !escape) {
+                SDL_GetRelativeMouseState(nullptr, nullptr);
+            } else {
+                if (captured_ && window)
+                    SDL_SetWindowRelativeMouseMode(window, false);
+                captured_ = capturing_click_ = false;
+            }
             state_ = {};
             previous_visor_ = next_visor_ = false;
             mouse_was_down_ = click;
@@ -142,8 +148,10 @@ public:
             return false;
         // Allow several VI fields between game input updates, including in
         // 30 Hz modes. Menus stop calling the player input routines.
-        if (!(consume & GCNLLR_MOUSE_NO_ACTIVATE))
+        if (!(consume & GCNLLR_MOUSE_NO_ACTIVATE)) {
             remaining_polls_ = 6;
+            keep_capture_ = (consume & GCNLLR_MOUSE_KEEP_CAPTURE) != 0;
+        }
         if (settings_.pad_layout && !captured_)
             return false;
         if (consume & (GCNLLR_MOUSE_COMBAT | GCNLLR_MOUSE_MORPH_BALL))
@@ -225,6 +233,7 @@ private:
     unsigned remaining_polls_ = 0;
     bool enabled_ = false;
     bool captured_ = false;
+    bool keep_capture_ = false;
     bool capturing_click_ = false;
     bool mouse_was_down_ = false;
     bool previous_visor_ = false;
