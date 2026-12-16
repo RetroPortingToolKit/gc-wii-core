@@ -546,6 +546,9 @@ struct RetainedCopy {
     GcnllrNativeGxCopy copy;
     gcnllr::gpu_bridge::EncodedImageHandle image;
     aurora::gfx::gxcore::OwnedTexture texture;
+    // Private staging only. The resident memory owner decides when (and
+    // which slices of) this generation become visible in guest memory.
+    std::vector<uint8_t> staged_tile{};
 #if GCNLLR_GPU_OWNED_TEXTURES
     struct TextureView {
         uint32_t format,width,height;
@@ -681,6 +684,51 @@ std::shared_ptr<aurora::gfx::TextureRef> owned_texture(uint32_t address,uint32_t
     }
     return {};
 }
+// A depth query can consist of many one-tile copies. They are distinct
+// immutable resolves, but need only one submission and one mapped buffer.
+// The synchronous producer can defer its submission until observation.
+static constexpr bool group_tiles=GCNLLR_GPU_OWNED_TEXTURES && GCNLLR_BATCHED_SUBMISSION &&
+                                  !GCNLLR_GX_FIFO_WORKER && !GCNLLR_ASYNC_COPIES;
+static bool single_tile(const GcnllrNativeGxCopy& c) {
+    return !c.flags && c.rows==1 && c.row_bytes<=64;
+}
+#if GCNLLR_GPU_OWNED_TEXTURES
+static std::vector<uint8_t> read_tiles(const RetainedCopy& first) {
+    const auto& t=first.texture;
+    std::vector<uint64_t> tokens{first.copy.token};
+    std::vector<aurora::gfx::TextureHandle> images{t.texture};
+    {
+        std::lock_guard lock(retained_mutex);
+        for(const auto& [token,r]:retained_copies) {
+            if(token==first.copy.token || !single_tile(r.copy) || !r.staged_tile.empty())continue;
+            const auto& other=r.texture;
+            if(!other.texture || other.format!=t.format || other.width!=t.width || other.height!=t.height ||
+               other.texture->size.width!=t.texture->size.width || other.texture->size.height!=t.texture->size.height ||
+               other.texture->format!=t.texture->format)continue;
+            tokens.push_back(token);
+            images.push_back(other.texture);
+            if(images.size()==64)break;
+        }
+    }
+    const auto pixels=aurora::gfx::read_matching_textures_rgba8(images);
+    const auto w=t.texture->size.width,h=t.texture->size.height;
+    const size_t layer=size_t(w)*h*4;
+    if(!layer || pixels.size()!=layer*images.size())throw std::runtime_error("GPU tile readback failed");
+    const auto encode=[&](size_t i) {
+        return gcnllr::encode_native_copy(t.format,t.width,t.height,
+                std::span<const uint8_t>(pixels).subspan(i*layer,layer),w,h);
+    };
+    if(images.size()>1) {
+        std::lock_guard lock(retained_mutex);
+        for(size_t i=1;i<images.size();++i) {
+            auto it=retained_copies.find(tokens[i]);
+            if(it!=retained_copies.end() && it->second.texture.texture==images[i])
+                it->second.staged_tile=encode(i);
+        }
+    }
+    return encode(0);
+}
+#endif
 int materialize_copy(uint64_t token) {
     if(!initialized || failed.load())return 0;
     const auto retained=retained_copy(token);
@@ -700,8 +748,16 @@ int materialize_copy(uint64_t token) {
                 throw std::runtime_error("Resident XFB geometry changed");
             bytes=image.yuy2;
         } else {
-            if(GCNLLR_GPU_FRAME_PACKETS)gcnllr::gpu_bridge::submit_copies();
-            bytes=aurora::gfx::gxcore::materialize_owned_texture(retained.texture);
+            if(!retained.staged_tile.empty())bytes=retained.staged_tile;
+            else {
+                if(GCNLLR_GPU_FRAME_PACKETS || (group_tiles && single_tile(c)))
+                    gcnllr::gpu_bridge::submit_copies();
+#if GCNLLR_GPU_OWNED_TEXTURES
+                if(group_tiles && single_tile(c))bytes=read_tiles(retained);
+                else
+#endif
+                    bytes=aurora::gfx::gxcore::materialize_owned_texture(retained.texture);
+            }
         }
         if(bytes.size()!=size_t(c.row_bytes)*c.rows)
             throw std::runtime_error("Resident copy byte geometry changed");
@@ -846,9 +902,10 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
         if(streamed_readbacks>=16)retire_streams(true);
 #endif
         const auto capture_begin=Clock::now();
-        auto texture=aurora::gfx::gxcore::capture_owned_efb_copy(command,!GCNLLR_GPU_FRAME_PACKETS);
+        const bool defer=GCNLLR_GPU_FRAME_PACKETS || (group_tiles && rows==1 && row_bytes<=64);
+        auto texture=aurora::gfx::gxcore::capture_owned_efb_copy(command,!defer);
         owned_copy_capture_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-capture_begin).count(),std::memory_order_relaxed);
-        if(GCNLLR_GPU_FRAME_PACKETS)gcnllr::gpu_bridge::note_recorded_copy();
+        if(defer)gcnllr::gpu_bridge::note_recorded_copy();
 #if GCNLLR_ASYNC_COPIES
         auto stream=std::make_shared<StreamedBytes>();stream->texture=texture;
 #if GCNLLR_COMPOSED_SCANOUT
@@ -1831,6 +1888,14 @@ extern "C" GCNLLR_EXPORT void gcnllr_native_gx_scanout_view(uint32_t x,uint32_t 
                                                            uint32_t aspect_width,uint32_t aspect_height,
                                                            uint32_t trim_lines) {
     gcnllr::gpu_bridge::set_scanout_view(x,y,columns,rows,aspect_width,aspect_height,trim_lines);
+}
+
+extern "C" GCNLLR_EXPORT void gcnllr_native_gx_artwork_bounds(float fraction) {
+    gcnllr::gpu_bridge::set_artwork_bounds(fraction);
+}
+
+extern "C" GCNLLR_EXPORT void gcnllr_native_gx_interpolation_views(uint32_t columns,uint32_t rows,uint32_t views) {
+    gcnllr::gpu_bridge::set_interpolation_views(columns,rows,views);
 }
 
 extern "C" GCNLLR_EXPORT void gcnllr_native_gx_scanout_timing(uint64_t native_ns) {

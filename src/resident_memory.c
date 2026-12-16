@@ -19,6 +19,7 @@ static const char* const materialize_reasons[]={"partial-publish","eviction","re
 struct GcnResidentMemory {
     GcnResidentMemoryConfig config;
     Record* records;
+    uint32_t image_slots;
     uint32_t* page_refs;
     GcnResidentPageBounds* page_bounds;
     uint8_t* stale_bounds;
@@ -248,9 +249,9 @@ static bool materialize(GcnResidentMemory* m,uint32_t index,unsigned reason,uint
     }
     ++m->stats.materializations;retire(m,index,false);return true;
 }
-static uint32_t oldest(const GcnResidentMemory* m) {
+static uint32_t oldest(const GcnResidentMemory* m,uint32_t first,uint32_t limit) {
     uint32_t selected=m->config.capacity;uint64_t generation=UINT64_MAX;
-    for(uint32_t i=0;i<m->config.capacity;i++)if(m->records[i].owned &&
+    for(uint32_t i=first;i<limit;i++)if(m->records[i].owned &&
         (selected==m->config.capacity || m->records[i].copy.generation<generation)) {
         selected=i;generation=m->records[i].copy.generation;
     }
@@ -275,9 +276,23 @@ GcnResidentMemory* gcn_resident_memory_create(const GcnResidentMemoryConfig* con
         free(m->pending);free(m);return NULL;
     }
     for(size_t i=0;i<words;i++)atomic_init(m->pending+i,0);
+    m->image_slots=config->capacity;
     m->config=*config;m->pages=(uint32_t)pages;m->profile=getenv("GCNLLR_RESIDENT_PROFILE")!=NULL;
     m->first_stale=m->pages;
     memset(config->page_flags,0,m->pages);return m;
+}
+/* A burst of depth queries can otherwise push the scaled display out of
+ * residency before VI uses it. Reserve one page worth of RGBA8/Z24 tiles.
+ * Only replacement is partitioned. Both classes always see one address space. */
+enum {GX_TILE_BYTES=64};
+GcnResidentMemory* gcn_resident_memory_create_gpu(const GcnResidentMemoryConfig* config) {
+    if(!config || !config->capacity || config->capacity>GCN_RESIDENT_MAX_RECORDS)return NULL;
+    GcnResidentMemoryConfig layout=*config;
+    const uint32_t tiles=config->page_size/GX_TILE_BYTES;
+    if(tiles<=GCN_RESIDENT_MAX_RECORDS-layout.capacity)layout.capacity+=tiles;
+    GcnResidentMemory* m=gcn_resident_memory_create(&layout);
+    if(m)m->image_slots=config->capacity;
+    return m;
 }
 static bool publish(GcnResidentMemory* m,uint64_t token,const GcnResidentRows* destination,
                     uint64_t* generation,bool sliced) {
@@ -300,10 +315,12 @@ static bool publish(GcnResidentMemory* m,uint64_t token,const GcnResidentRows* d
     }
     /* Covered predecessors stay owned until all fallible work succeeds. If
      * publication fails, their stale RAM must not become accessible. */
-    for(uint32_t i=0;i<m->config.capacity;i++)if(!m->records[i].owned ||
+    const bool tile=m->image_slots<m->config.capacity && next.rows==1 && next.row_bytes<=GX_TILE_BYTES;
+    const uint32_t first=tile?m->image_slots:0,limit=tile?m->config.capacity:m->image_slots;
+    for(uint32_t i=first;i<limit;i++)if(!m->records[i].owned ||
         record_covered(m->records+i,next)) {slot=i;break;}
     if(slot==m->config.capacity) {
-        slot=oldest(m);
+        slot=oldest(m,first,limit);
         if(!materialize(m,slot,M_EVICT,next.offset,(uint32_t)(end(&next)-next.offset)))return finish(m,false);
         ++m->stats.evictions;
     }
@@ -411,7 +428,7 @@ bool gcn_resident_memory_complete(GcnResidentMemory* m,uint64_t token) {
 bool gcn_resident_memory_flush(GcnResidentMemory* m) {
     if(!m)return true;
     if(!begin(m))return false;
-    while(m->stats.owned)if(!materialize(m,oldest(m),M_FLUSH,0,0))return finish(m,false);
+    while(m->stats.owned)if(!materialize(m,oldest(m,0,m->config.capacity),M_FLUSH,0,0))return finish(m,false);
     m->error=GCN_RESIDENT_OK;return finish(m,true);
 }
 bool gcn_resident_memory_destroy(GcnResidentMemory* m) {

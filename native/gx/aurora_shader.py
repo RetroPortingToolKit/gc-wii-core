@@ -145,6 +145,13 @@ def shader_info(text, packet_uniform=False, matrix_header=None):
 
 
 def shader(text, packet_shader_cache=False, matrix_header=None):
+    # GX writes the configured destination alpha independently of the last
+    # TEV stage. The blend constant scales the fragment's output alpha, so
+    # supply one after all alpha comparisons on passes that replace it.
+    text = once(text, '@fragment\nfn fs_main(in: VertexOutput)',
+                'override replace_alpha: bool = false;\n@fragment\nfn fs_main(in: VertexOutput)')
+    text = once(text, '    return prev;',
+                '    return vec4f(prev.rgb, select(prev.a, 1.0, replace_alpha));')
     text = once(text, '    pad: vec2u,\n', '    alpha_ref: vec2u,\n')
     text = once(text, '''static AlphaCompareExpr alpha_compare(GXCompare comp, u8 ref) {
   const auto iref = static_cast<u32>(ref);

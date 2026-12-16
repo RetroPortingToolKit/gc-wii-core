@@ -17,6 +17,8 @@ void set_default_aspect(uint32_t width,uint32_t height);
 void set_scanout_view(uint32_t x,uint32_t y,uint32_t columns,uint32_t rows,
                       uint32_t aspect_width,uint32_t aspect_height,uint32_t trim_lines);
 void set_scanout_timing(uint64_t native_ns);
+void set_interpolation_views(uint32_t columns,uint32_t rows,uint32_t views);
+void set_artwork_bounds(float fraction);
 unsigned efb_scale(const char* setting);
 void initialize();
 void set_idle_dimming(bool enabled);

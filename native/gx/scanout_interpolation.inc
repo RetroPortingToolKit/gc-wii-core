@@ -16,21 +16,25 @@ constexpr char ScanoutInterpolationShader[] = R"(
 @group(0) @binding(7) var sampleFilter: sampler;
 @group(0) @binding(8) var<uniform> phases: vec4u;
 
-fn bounded(p: vec2i, dims: vec2i) -> vec2i {
-    return clamp(p, vec2i(0), dims - vec2i(1));
+// The grid belongs to this queued pair. Restrict matching, flow filtering
+// and source filtering independently so no sample crosses a divider.
+fn region(p: vec2i, dims: vec2i) -> vec4i {
+    let grid = vec2i(phases.zw);
+    let cell = min(((p + vec2i(1)) * grid - vec2i(1)) / dims, grid - vec2i(1));
+    return vec4i(cell * dims / grid, (cell + vec2i(1)) * dims / grid - vec2i(1));
 }
 
 fn luma(rgb: vec3f) -> f32 {
     return dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
 }
 
-fn error_at(p: vec2i, h: vec2i, dims: vec2i) -> f32 {
+fn error_at(p: vec2i, h: vec2i, bounds: vec4i) -> f32 {
     var error = 0.0;
     for (var y = -3; y <= 3; y += 3) {
         for (var x = -3; x <= 3; x += 3) {
             let q = p + vec2i(x, y);
-            let a = textureLoad(prior, bounded(q - h, dims), 0).rgb;
-            let b = textureLoad(next, bounded(q + h, dims), 0).rgb;
+            let a = textureLoad(prior, clamp(q - h, bounds.xy, bounds.zw), 0).rgb;
+            let b = textureLoad(next, clamp(q + h, bounds.xy, bounds.zw), 0).rgb;
             let difference = abs(a - b);
             error += luma(difference) + 0.25 * max(max(difference.r, difference.g), difference.b);
         }
@@ -42,9 +46,10 @@ fn error_at(p: vec2i, h: vec2i, dims: vec2i) -> f32 {
 fn estimate(@builtin(global_invocation_id) id: vec3u) {
     if (any(id.xy >= textureDimensions(flowOut))) { return; }
     let dims = vec2i(textureDimensions(next));
-    let p = bounded(vec2i(id.xy * 8u + 4u), dims);
+    let p = min(vec2i(id.xy * 8u + 4u), dims - vec2i(1));
+    let bounds = region(p, dims);
     var best = vec2i(0);
-    let stationary = error_at(p, best, dims);
+    let stationary = error_at(p, best, bounds);
     var bestScore = stationary;
     // Smooth a transport that moves both sources toward the output pixel.
     // Bias ties toward no motion to keep still elements such as the HUD sharp.
@@ -52,7 +57,7 @@ fn estimate(@builtin(global_invocation_id) id: vec3u) {
         for (var y = -8; y <= 8; y += 4) {
             for (var x = -8; x <= 8; x += 4) {
                 let h = vec2i(x, y);
-                let score = error_at(p, h, dims) + 0.0025 * f32(abs(x) + abs(y));
+                let score = error_at(p, h, bounds) + 0.0025 * f32(abs(x) + abs(y));
                 if (score < bestScore) { best = h; bestScore = score; }
             }
         }
@@ -61,7 +66,7 @@ fn estimate(@builtin(global_invocation_id) id: vec3u) {
             for (var y = -1; y <= 1; y += 1) {
                 for (var x = -1; x <= 1; x += 1) {
                     let h = clamp(center + vec2i(x, y) * stride, vec2i(-10), vec2i(10));
-                    let score = error_at(p, h, dims) + 0.0025 * f32(abs(h.x) + abs(h.y));
+                    let score = error_at(p, h, bounds) + 0.0025 * f32(abs(h.x) + abs(h.y));
                     if (score < bestScore) { best = h; bestScore = score; }
                 }
             }
@@ -71,20 +76,22 @@ fn estimate(@builtin(global_invocation_id) id: vec3u) {
 }
 
 @compute @workgroup_size(1)
-fn scene() {
-    let dims = textureDimensions(flow);
+fn scene(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(flow);
+    let origin = id.xy * size / phases.zw;
+    let dims = (id.xy + vec2u(1u)) * size / phases.zw - origin;
     var changed = 0u;
     var unmatched = 0u;
     for (var y = 0u; y < 8u; y += 1u) {
         for (var x = 0u; x < 8u; x += 1u) {
-            let p = vec2i((vec2u(x, y) * 2u + 1u) * dims / 16u);
+            let p = vec2i(origin + (vec2u(x, y) * 2u + 1u) * dims / 16u);
             let m = textureLoad(flow, p, 0);
             changed += select(0u, 1u, m.z > 0.14);
             unmatched += select(0u, 1u, m.w > 0.10);
         }
     }
     let reject = changed >= 36u && unmatched >= 25u;
-    textureStore(cutOut, vec2i(0), vec4f(select(0.0, 1.0, reject), 0.0, 0.0, 1.0));
+    textureStore(cutOut, vec2i(id.xy), vec4f(select(0.0, 1.0, reject), 0.0, 0.0, 1.0));
 }
 
 @compute @workgroup_size(8, 8)
@@ -96,15 +103,23 @@ fn synthesize(@builtin(global_invocation_id) id: vec3u) {
     let after = textureLoad(next, p, 0);
     let time = (f32(id.z + phases.y) + 1.0) / (f32(phases.x) + 1.0);
     let nearest = select(before, after, time > 0.5);
-    if (textureLoad(cut, vec2i(0), 0).r != 0.0) {
+    let bounds = region(p, dims);
+    let cell = ((p + vec2i(1)) * vec2i(phases.zw) - vec2i(1)) / dims;
+    if (textureLoad(cut, cell, 0).r != 0.0) {
         textureStore(output, p, i32(id.z), nearest);
         return;
     }
     let center = vec2f(p) + 0.5;
-    let m = textureSampleLevel(flow, sampleFilter, center / (8.0 * vec2f(textureDimensions(flow))), 0.0);
+    let flowSize = vec2i(textureDimensions(flow));
+    let flowMin = vec2f(cell * flowSize / vec2i(phases.zw)) + 0.5;
+    let flowMax = vec2f((cell + vec2i(1)) * flowSize / vec2i(phases.zw)) - 0.5;
+    let flowPos = clamp(center / 8.0, flowMin, flowMax) / vec2f(flowSize);
+    let m = textureSampleLevel(flow, sampleFilter, flowPos, 0.0);
+    let lo = vec2f(bounds.xy) + 0.5;
+    let hi = vec2f(bounds.zw) + 0.5;
     let uvScale = 1.0 / vec2f(dims);
-    let movedBefore = textureSampleLevel(prior, sampleFilter, (center - 2.0 * time * m.xy) * uvScale, 0.0);
-    let movedAfter = textureSampleLevel(next, sampleFilter, (center + 2.0 * (1.0 - time) * m.xy) * uvScale, 0.0);
+    let movedBefore = textureSampleLevel(prior, sampleFilter, clamp(center - 2.0 * time * m.xy, lo, hi) * uvScale, 0.0);
+    let movedAfter = textureSampleLevel(next, sampleFilter, clamp(center + 2.0 * (1.0 - time) * m.xy, lo, hi) * uvScale, 0.0);
     let stationary = max(max(abs(before.r - after.r), abs(before.g - after.g)), abs(before.b - after.b));
     let mismatch = luma(abs(movedBefore.rgb - movedAfter.rgb));
     // Fade unreliable motion per pixel. A hard cutoff at the edge of a
@@ -127,6 +142,7 @@ struct ScanoutInterpolation {
   unsigned heldSet = 0;
   bool hasPrevious = false;
   uint32_t targetFps = 0;
+  uint32_t layout = 0;
   double generatedCredit = 0.0;
   uint64_t lastNativeNs = 0;
   PresentClock::time_point lastFrame{};
@@ -163,7 +179,7 @@ struct ScanoutInterpolation {
       height = source.size.height;
       flow = texture((width + MotionTile - 1) / MotionTile, (height + MotionTile - 1) / MotionTile,
                      1, wgpu::TextureFormat::RGBA16Float).CreateView();
-      cut = texture(1, 1, 1, wgpu::TextureFormat::RGBA8Unorm).CreateView();
+      cut = texture(2, 2, 1, wgpu::TextureFormat::RGBA8Unorm).CreateView();
       layers = 0;
     }
     if (layers < count) {
@@ -192,15 +208,19 @@ struct ScanoutInterpolation {
       pass.DispatchWorkgroups(x, y, z);
       pass.End();
     };
-    const std::array<uint32_t, 4> uniform{totalPhases,firstPhase,0,0};
+    const uint32_t columns = layout ? layout & 255u : 1u;
+    const uint32_t rows = layout ? (layout >> 8) & 255u : 1u;
+    const std::array<uint32_t, 4> uniform{totalPhases,firstPhase,columns,rows};
     g_queue.WriteBuffer(phaseUniform, 0, uniform.data(), sizeof(uniform));
     const uint32_t groupsX = (width + 7) / 8, groupsY = (height + 7) / 8;
     dispatch(estimate, std::array{wgpu::BindGroupEntry{.binding = 0, .textureView = prior.view},
         wgpu::BindGroupEntry{.binding = 1, .textureView = next.view},
-        wgpu::BindGroupEntry{.binding = 2, .textureView = flow}}, (groupsX + 7) / 8, (groupsY + 7) / 8,
+        wgpu::BindGroupEntry{.binding = 2, .textureView = flow},
+        wgpu::BindGroupEntry{.binding = 8, .buffer = phaseUniform, .size = sizeof(uniform)}}, (groupsX + 7) / 8, (groupsY + 7) / 8,
         1, "Scanout motion");
     dispatch(scene, std::array{wgpu::BindGroupEntry{.binding = 3, .textureView = flow},
-        wgpu::BindGroupEntry{.binding = 5, .textureView = cut}}, 1, 1, 1, "Scanout scene");
+        wgpu::BindGroupEntry{.binding = 5, .textureView = cut},
+        wgpu::BindGroupEntry{.binding = 8, .buffer = phaseUniform, .size = sizeof(uniform)}}, columns, rows, 1, "Scanout scene");
     dispatch(synthesize, std::array{wgpu::BindGroupEntry{.binding = 0, .textureView = prior.view},
         wgpu::BindGroupEntry{.binding = 1, .textureView = next.view},
         wgpu::BindGroupEntry{.binding = 3, .textureView = flow},
@@ -237,7 +257,7 @@ static bool present_interpolated_scanout(wgpu::CommandEncoder& encoder,
                                         const EndFrameCallback& callback, const webgpu::TextureWithSampler& source,
                                         uint64_t frameId, uint32_t targetFps,
                                         uint32_t aspectWidth, uint32_t aspectHeight,
-                                        uint64_t nativeNs) {
+                                        uint64_t nativeNs, uint32_t layout) {
   auto& interpolation = g_scanoutInterpolation;
   if (!source.texture || source.format != wgpu::TextureFormat::RGBA8Unorm) {
     interpolation.hasPrevious = false;
@@ -254,7 +274,7 @@ static bool present_interpolated_scanout(wgpu::CommandEncoder& encoder,
   const auto spacing = std::chrono::nanoseconds(1'000'000'000 / targetFps);
   const auto& previous = interpolation.held[interpolation.heldSet][MaxGenerated];
   const bool continuous = interpolation.hasPrevious && interval < std::chrono::milliseconds(70) &&
-      interpolation.targetFps == targetFps;
+      interpolation.targetFps == targetFps && interpolation.layout == layout;
   const bool canBlend = continuous && previous.size.width == source.size.width &&
       previous.size.height == source.size.height;
   if (!continuous)
@@ -318,6 +338,7 @@ static bool present_interpolated_scanout(wgpu::CommandEncoder& encoder,
   const uint32_t count = totalPhases - firstPhase;
   interpolation.hasPrevious = true;
   interpolation.targetFps = targetFps;
+  interpolation.layout = layout;
   interpolation.heldSet = (interpolation.heldSet + 1) % interpolation.held.size();
   auto& held = interpolation.held[interpolation.heldSet];
   flush_presents_from(&held.front(), &held.back());

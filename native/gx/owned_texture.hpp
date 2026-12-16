@@ -7,6 +7,9 @@
 namespace gxruntime::gxcore {struct EfbCopyCommand;}
 namespace aurora::gfx {
 struct TextureRef;
+// One packed RGBA image per immutable handle, in request order.
+std::vector<uint8_t> read_matching_textures_rgba8(
+    const std::vector<std::shared_ptr<TextureRef>>& textures);
 namespace gxcore {
 // Provider-private immutable producer. Guest layout is independent of the
 // rendered target size, and remains available without touching live GX state.

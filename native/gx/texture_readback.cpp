@@ -7,6 +7,7 @@
 #include "gfx/render_worker.hpp"
 #include "webgpu/gpu.hpp"
 #include "hitch_sink.hpp"
+#include "owned_texture.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -19,11 +20,11 @@ namespace aurora::gfx {
 namespace {
 struct ReadbackPool {
     wgpu::Buffer buffer;
-    uint64_t capacity{},reads{},allocations{},polls{};
+    uint64_t capacity{},reads{},allocations{},polls{},images{};
     ~ReadbackPool() {
-        std::fprintf(stderr,"[native-gpu-readback] reads=%llu allocations=%llu fallback-polls=%llu capacity=%llu\n",
+        std::fprintf(stderr,"[native-gpu-readback] reads=%llu allocations=%llu fallback-polls=%llu capacity=%llu images=%llu\n",
             (unsigned long long)reads,(unsigned long long)allocations,
-            (unsigned long long)polls,(unsigned long long)capacity);
+            (unsigned long long)polls,(unsigned long long)capacity,(unsigned long long)images);
     }
 };
 struct ReadbackResult {
@@ -37,20 +38,23 @@ std::vector<uint8_t> read_texture_rgba8(const TextureHandle& texture) {
     if(!texture || render_worker::is_worker_thread())return {};
     return read_texture_rgba8(texture->texture,texture->size,texture->format);
 }
-std::vector<uint8_t> read_texture_rgba8(const wgpu::Texture& texture,wgpu::Extent3D size,
-                                      wgpu::TextureFormat format) {
+static std::vector<uint8_t> read_layers(std::vector<wgpu::Texture> textures,wgpu::Extent3D size,
+                                       wgpu::TextureFormat format) {
     gcnllr::hitch::Span hitch(GCN_HITCH_READBACK);
-    if(!texture || render_worker::is_worker_thread() || !size.width || !size.height ||
+    if(textures.empty() || render_worker::is_worker_thread() || !size.width || !size.height ||
+       textures.size()>UINT32_MAX/size.height ||
        size.width>(UINT32_MAX-255u)/4u)return {};
     const bool bgra=format==wgpu::TextureFormat::BGRA8Unorm || format==wgpu::TextureFormat::BGRA8UnormSrgb;
     if(!bgra && format!=wgpu::TextureFormat::RGBA8Unorm && format!=wgpu::TextureFormat::RGBA8UnormSrgb)return {};
     auto result=std::make_shared<ReadbackResult>();
-    render_worker::enqueue_work([texture,size,bgra,result] {
+    render_worker::enqueue_work([textures=std::move(textures),size,bgra,result]() mutable {
         // This worker exits (and destroys its TLS) before webgpu::shutdown.
         // Nothing is retained on the machine/FIFO thread across device teardown.
         static thread_local ReadbackPool pool;
         try {
             const uint32_t stride=(size.width*4u+255u)&~255u;
+            const auto layerHeight=size.height;
+            size.height*=uint32_t(textures.size());
             const uint64_t bytes=uint64_t(stride)*size.height;
             if(!pool.buffer || pool.capacity<bytes) {
                 const wgpu::BufferDescriptor descriptor{.label="GX ordered copy readback",
@@ -58,14 +62,19 @@ std::vector<uint8_t> read_texture_rgba8(const wgpu::Texture& texture,wgpu::Exten
                 pool.buffer=webgpu::g_device.CreateBuffer(&descriptor);pool.capacity=bytes;++pool.allocations;
             }
             ++pool.reads;
+            pool.images+=textures.size();
             auto buffer=pool.buffer;
             auto encoder=webgpu::g_device.CreateCommandEncoder();
             if(!buffer || !encoder)return;
-            const wgpu::TexelCopyTextureInfo source{.texture=texture};
-            const wgpu::TexelCopyBufferInfo destination{
-                .layout={.bytesPerRow=stride,.rowsPerImage=size.height},.buffer=buffer};
-            const wgpu::Extent3D extent{.width=size.width,.height=size.height,.depthOrArrayLayers=1};
-            encoder.CopyTextureToBuffer(&source,&destination,&extent);
+            const wgpu::Extent3D extent{.width=size.width,.height=layerHeight,.depthOrArrayLayers=1};
+            uint64_t offset=0;
+            for(const auto& texture:textures) {
+                const wgpu::TexelCopyTextureInfo source{.texture=texture};
+                const wgpu::TexelCopyBufferInfo destination{
+                    .layout={.offset=offset,.bytesPerRow=stride,.rowsPerImage=layerHeight},.buffer=buffer};
+                encoder.CopyTextureToBuffer(&source,&destination,&extent);
+                offset+=uint64_t(stride)*layerHeight;
+            }
             const auto commands=encoder.Finish();webgpu::g_queue.Submit(1,&commands);
             const auto future=buffer.MapAsync(wgpu::MapMode::Read,0,bytes,wgpu::CallbackMode::WaitAnyOnly,
                 [buffer,bytes,stride,size,bgra,result](wgpu::MapAsyncStatus status,wgpu::StringView) {
@@ -99,6 +108,24 @@ std::vector<uint8_t> read_texture_rgba8(const wgpu::Texture& texture,wgpu::Exten
     render_worker::synchronize();
     if(result->error)std::rethrow_exception(result->error);
     return result->done?std::move(result->rgba):std::vector<uint8_t>{};
+}
+std::vector<uint8_t> read_texture_rgba8(const wgpu::Texture& texture,wgpu::Extent3D size,
+                                      wgpu::TextureFormat format) {
+    if(!texture)return {};
+    return read_layers({texture},size,format);
+}
+std::vector<uint8_t> read_matching_textures_rgba8(const std::vector<TextureHandle>& textures) {
+    if(textures.empty() || !textures.front())return {};
+    const auto size=textures.front()->size;
+    const auto format=textures.front()->format;
+    std::vector<wgpu::Texture> layers;
+    layers.reserve(textures.size());
+    for(const auto& t:textures) {
+        if(!t || !t->texture || t->format!=format || t->size.width!=size.width ||
+           t->size.height!=size.height)return {};
+        layers.push_back(t->texture);
+    }
+    return read_layers(std::move(layers),size,format);
 }
 }
 

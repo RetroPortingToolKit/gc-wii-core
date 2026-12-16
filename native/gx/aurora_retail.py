@@ -561,6 +561,19 @@ def instrument_texture_cache(text):
     return text
 
 def compose_texture(text,root=None):
+    # Color factors that read the source alpha need its original value.
+    # Other passes can replace it after the fragment's discard tests.
+    fragment = '  const wgpu::FragmentState fragmentState{\n      .module = shader,\n      .entryPoint = "fs_main",'
+    text=once(text,fragment,'''  const auto reads_alpha=[](GXBlendFactor f) {
+    return f==GX_BL_SRCALPHA || f==GX_BL_INVSRCALPHA;
+  };
+  const bool replace_alpha=config.dstAlpha!=UINT32_MAX && config.alphaUpdate &&
+      (!config.colorUpdate || config.blendMode!=GX_BM_BLEND ||
+       (!reads_alpha(config.blendFacSrc) && !reads_alpha(config.blendFacDst)));
+  const wgpu::ConstantEntry alpha_override{.key="replace_alpha",.value=1.0};
+''' + fragment + '''
+      .constantCount = replace_alpha ? 1u : 0u,
+      .constants = replace_alpha ? &alpha_override : nullptr,''')
     text=once(text, '  for (u8 i = 0; i < g_gxState.numTexGens; ++i) {',
         '''  // Capture texgen count in a reserved shader-key byte. Disabled
   // texturing differs without texgens; worker compilation must use captured

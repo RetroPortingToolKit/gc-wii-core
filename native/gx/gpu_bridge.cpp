@@ -60,7 +60,7 @@ void machine_seal_display_source(ClipRect);
 void machine_encode_tail(std::function<void(wgpu::CommandEncoder&)>);
 void machine_present_next_scanout(std::shared_ptr<const webgpu::TextureWithSampler>,
                                   uint32_t targetFps, uint32_t aspectWidth, uint32_t aspectHeight,
-                                  uint64_t native_ns);
+                                  uint64_t native_ns, uint32_t layout);
 void machine_encode_before_draw(std::function<void(wgpu::CommandEncoder&)>);
 }
 
@@ -92,6 +92,10 @@ struct PresentationFrame {
     std::array<uint32_t,3> filter{};
 };
 static std::shared_ptr<PresentationFrame> pending_presentation;
+static float artwork_fraction{};
+void set_artwork_bounds(float fraction) {
+    artwork_fraction=fraction>0.f && fraction<1.f ? fraction : 0.f;
+}
 struct DisplayBand;
 struct EncodedImage {
     uint32_t width{},height{};
@@ -146,6 +150,7 @@ struct ScanoutView {
 static ScanoutView scanout_view;
 static uint32_t default_aspect_width{},default_aspect_height{};
 static uint64_t scanout_native_ns{};
+static uint32_t scanout_layout{};
 #endif
 static std::array<wgpu::RenderPipeline,8> clear_pipelines;
 static std::vector<uint8_t> pixels;
@@ -173,6 +178,7 @@ struct DisplayBand {
     std::shared_ptr<const PresentationFrame> presentation;
     uint32_t source_rows{};
     float yscale{1.f};
+    float artwork{};
     std::array<uint32_t,3> weights{};
     EncodedImageHandle encoded;
     uint64_t offset{};
@@ -208,7 +214,7 @@ void submit_copies() {
     }
 #endif
 }
-static constexpr size_t display_param_words=GCNLLR_NATIVE_TYPED_OUTPUT ? 12 : (GCNLLR_GPU_OWNED_DISPLAY ? 12 : 8);
+static constexpr size_t display_param_words=GCNLLR_NATIVE_TYPED_OUTPUT ? 12 : (GCNLLR_GPU_OWNED_DISPLAY ? 16 : 8);
 
 static wgpu::Buffer display_parameters(const DisplayBand& band,
                                        [[maybe_unused]] std::array<uint32_t,2> range={}) {
@@ -222,6 +228,7 @@ static wgpu::Buffer display_parameters(const DisplayBand& band,
         band.width,band.height,band.scale,band.source_x | (band.source_y << 16)
 #if GCNLLR_GPU_OWNED_DISPLAY
         ,band.source_rows,std::bit_cast<uint32_t>(band.yscale),range[0],range[1]
+        ,std::bit_cast<uint32_t>(band.artwork),0,0,0
 #endif
     };
 
@@ -335,7 +342,7 @@ static constexpr char display_sampling_shader[]=R"(
 )"
 #if GCNLLR_GPU_OWNED_DISPLAY
 R"(
-struct CopyParameters { weights: vec4<u32>, geometry: vec4<u32>, stretch: vec4<u32> };
+struct CopyParameters { weights: vec4<u32>, geometry: vec4<u32>, stretch: vec4<u32>, artwork: vec4<f32> };
 )"
 #else
 R"(
@@ -444,7 +451,33 @@ fn host_color(position: vec2<u32>) -> vec3<i32> {
 }
 @compute @workgroup_size(16,8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id.xy>=textureDimensions(dst))) { return; }
-    let color=host_color(id.xy+parameters.stretch.zw);
+    let pos=id.xy+parameters.stretch.zw;
+    let fraction=parameters.artwork.x;
+    let extent=parameters.geometry.xy*parameters.geometry.z;
+    let uv=(vec2f(pos)+0.5)/vec2f(extent);
+    let edge=(1.0-fraction)*0.5;
+    if (fraction>0.0 && (uv.x<edge || uv.x>1.0-edge)) {
+        // A soft backdrop sampled inside the original artwork. Vary the
+        // sample footprint with distance instead of smearing an edge column.
+        // This runs on the retained display only, never on guest EFB copies.
+        let depth=(abs(uv.x-0.5)-0.5*fraction)/edge;
+        let radius=0.022+0.052*depth;
+        let center=vec2f(0.5+sign(uv.x-0.5)*fraction*(0.45-0.23*depth), uv.y);
+        let first=f32((parameters.weights.w&65535u)*parameters.geometry.z);
+        let height=f32(parameters.stretch.x*parameters.geometry.z);
+        var sum=vec3f(0.0);
+        for (var i=0; i<24; i++) {
+            let angle=2.39996323*f32(i);
+            let delta=vec2f(cos(angle)*fraction,sin(angle))*sqrt((f32(i)+0.5)/24.0)*radius;
+            let at=clamp(center+delta,vec2f(edge,0.0),vec2f(1.0-edge,1.0));
+            let q=vec2i(at*vec2f(f32(extent.x)-1.0,height-1.0)+vec2f(0.5,first+0.5));
+            sum+=textureLoad(src,q,0).rgb;
+        }
+        let tint=0.77-0.32*depth;
+        textureStore(dst,vec2i(id.xy),vec4f(sum*(tint/24.0),1.0));
+        return;
+    }
+    let color=host_color(pos);
     textureStore(dst,vec2<i32>(id.xy),vec4<f32>(vec3<f32>(color)/255.0,1.0));
 }
 )";
@@ -832,6 +865,8 @@ void record_display_copy(const gxruntime::gxcore::EfbCopyCommand& copy,const Dis
     auto& band=display_bands[pending_displays++];
     band.width=copy.width;band.height=copy.height;band.first_row=above;band.weights=weights;
     band.source_rows=copy.height;band.yscale=1.f;
+    band.artwork=artwork_fraction;
+    artwork_fraction=0.f;
     const auto& fb=gpu::g_frameBuffer;
     const gfx::ClipRect capture_rect{int(copy.src_x*fb.size.width/640),int(capture_y*fb.size.height/480),
         int(copy.width*fb.size.width/640),int(capture_height*fb.size.height/480)};
@@ -1325,7 +1360,7 @@ static bool queue_scanout_packet(
     gfx::machine_present_next_scanout(std::move(display),interpolationTarget,
                                      adapted_view ? aspect_width : default_aspect_width,
                                      adapted_view ? aspect_height : default_aspect_height,
-                                     scanout_native_ns);
+                                     scanout_native_ns, adapted_view ? 0u : scanout_layout);
     draw_mouse_settings();
     aurora_end_frame();
     present_trace::mark(present_trace::Lane::source,present_trace::Event::scanout_queued,scanout_frames);
@@ -1372,6 +1407,16 @@ void set_scanout_view(uint32_t x,uint32_t y,uint32_t columns,uint32_t rows,
 #else
     (void)x;(void)y;(void)columns;(void)rows;
     (void)aspect_width;(void)aspect_height;(void)trim_lines;
+#endif
+}
+void set_interpolation_views(uint32_t columns,uint32_t rows,uint32_t views) {
+#if GCNLLR_QUEUED_PRESENT
+    // Include the number of occupied views so a three-to-four player change
+    // invalidates the prior even though the divider positions are identical.
+    scanout_layout = columns && columns<=2 && rows && rows<=2 && views>1 && views<=columns*rows
+        ? columns | (rows<<8) | (views<<16) : 0u;
+#else
+    (void)columns;(void)rows;(void)views;
 #endif
 }
 void set_scanout_timing(uint64_t native_ns) {
@@ -1720,6 +1765,7 @@ void release() {
     worker::synchronize();release_depth();
     gfx::machine_raster_targets({},{},{},1);raster_color={};raster_resolved={};raster_depth={};raster_scale=1;
     pending_presentation.reset();frame_presentation.reset();cpu_presentations.clear();presentation_shown=false;
+    artwork_fraction=0.f;
     presentation_source_selected=false;presentation_source_address=0;
     presentation_output={};presentation_pixels={};presentation_capacity=0;presentation_pipeline={};
 
@@ -1729,6 +1775,7 @@ void release() {
     local_scanout.reset();
     scanout_view={};
     scanout_native_ns=0;
+    scanout_layout=0;
 #endif
     display_encoded={};display_encoded_capacity=0;display_encoder={};raster_display_encoder={};scanout_levels={};idle_dimming=false;
     scanout_input={};scanout_input_capacity=0;scanout_decoder={};

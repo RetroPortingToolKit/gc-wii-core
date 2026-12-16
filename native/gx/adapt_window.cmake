@@ -1068,7 +1068,7 @@ if(_gcnllr_midpoint_offset LESS 0)
   message(FATAL_ERROR "Pinned Aurora presentation frame packet differs")
 endif()
 string(REPLACE "${_gcnllr_midpoint_anchor}"
-  "${_gcnllr_midpoint_anchor}\n  std::shared_ptr<const webgpu::TextureWithSampler> scanoutSource;\n  uint32_t scanoutTarget = 0;\n  uint32_t scanoutAspectWidth = 0;\n  uint32_t scanoutAspectHeight = 0;\n  uint64_t scanoutNativeNs = 0;"
+  "${_gcnllr_midpoint_anchor}\n  std::shared_ptr<const webgpu::TextureWithSampler> scanoutSource;\n  uint32_t scanoutTarget = 0;\n  uint32_t scanoutAspectWidth = 0;\n  uint32_t scanoutAspectHeight = 0;\n  uint64_t scanoutNativeNs = 0;\n  uint32_t scanoutLayout = 0;"
   _gcnllr_common "${_gcnllr_common}")
 foreach(_gcnllr_midpoint_boundary IN ITEMS
     "static bool note_game_frame_end();"
@@ -1087,10 +1087,10 @@ foreach(_gcnllr_midpoint_boundary IN ITEMS
   endif()
 endforeach()
 string(REPLACE "static bool note_game_frame_end();"
-  "static bool note_game_frame_end();\nstatic bool present_interpolated_scanout(wgpu::CommandEncoder&, const EndFrameCallback&, const webgpu::TextureWithSampler&, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t);\nstatic void release_machine_interpolation();"
+  "static bool note_game_frame_end();\nstatic bool present_interpolated_scanout(wgpu::CommandEncoder&, const EndFrameCallback&, const webgpu::TextureWithSampler&, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t);\nstatic void release_machine_interpolation();"
   _gcnllr_common "${_gcnllr_common}")
 string(REPLACE "    const auto stats = packet.stats;"
-  "    const auto stats = packet.stats;\n    const auto scanout = std::move(packet.scanoutSource);\n    const auto scanoutTarget = packet.presents && scanout ? packet.scanoutTarget : 0u;\n    const auto scanoutAspectWidth = packet.scanoutAspectWidth;\n    const auto scanoutAspectHeight = packet.scanoutAspectHeight;\n    const auto scanoutNativeNs = packet.scanoutNativeNs;\n    const auto nativeFrameId = packet.frameId;"
+  "    const auto stats = packet.stats;\n    const auto scanout = std::move(packet.scanoutSource);\n    const auto scanoutTarget = packet.presents && scanout ? packet.scanoutTarget : 0u;\n    const auto scanoutAspectWidth = packet.scanoutAspectWidth;\n    const auto scanoutAspectHeight = packet.scanoutAspectHeight;\n    const auto scanoutNativeNs = packet.scanoutNativeNs;\n    const auto scanoutLayout = packet.scanoutLayout;\n    const auto nativeFrameId = packet.frameId;"
   _gcnllr_common "${_gcnllr_common}")
 string(REPLACE "      interpolate = packet.interpolate && callback && periodKnown;"
   "      interpolate = !scanout && packet.interpolate && callback && periodKnown;"
@@ -1099,7 +1099,7 @@ string(REPLACE "      hold = !interpolate && callback && periodKnown && frame_in
   "      hold = !scanout && !interpolate && callback && periodKnown && frame_interp::enabled();"
   _gcnllr_common "${_gcnllr_common}")
 string(REPLACE "    if (!clocked)\n      run_deferred_present();"
-  "    const bool presentedScanout = scanoutTarget && callback &&\n        present_interpolated_scanout(encoder, callback, *scanout, nativeFrameId, scanoutTarget,\n                                     scanoutAspectWidth, scanoutAspectHeight, scanoutNativeNs);\n    // A render segment submitted for a copy or readback carries no new scanout.\n    if (presents && !clocked && !presentedScanout)\n      run_deferred_present();"
+  "    const bool presentedScanout = scanoutTarget && callback &&\n        present_interpolated_scanout(encoder, callback, *scanout, nativeFrameId, scanoutTarget,\n                                     scanoutAspectWidth, scanoutAspectHeight, scanoutNativeNs, scanoutLayout);\n    // A render segment submitted for a copy or readback carries no new scanout.\n    if (presents && !clocked && !presentedScanout)\n      run_deferred_present();"
   _gcnllr_common "${_gcnllr_common}")
 string(REPLACE "    } else if (callback) {\n      if (presents)\n        g_heldShown = false;\n      callback(encoder);"
   [=[    } else if (callback && !presentedScanout) {

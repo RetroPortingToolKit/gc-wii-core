@@ -31,11 +31,12 @@ void machine_encode_tail(std::function<void(wgpu::CommandEncoder&)> encode) {
 
 void machine_present_next_scanout(std::shared_ptr<const webgpu::TextureWithSampler> source,
                                   uint32_t targetFps, uint32_t aspectWidth, uint32_t aspectHeight,
-                                  uint64_t nativeNs) {
+                                  uint64_t nativeNs, uint32_t layout) {
   auto& packet = current_frame_packet();
   packet.scanoutSource = std::move(source);
   packet.scanoutTarget = targetFps;
   packet.scanoutAspectWidth = aspectWidth;
   packet.scanoutAspectHeight = aspectHeight;
   packet.scanoutNativeNs = nativeNs;
+  packet.scanoutLayout = layout;
 }
