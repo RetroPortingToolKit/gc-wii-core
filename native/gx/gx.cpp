@@ -5,6 +5,7 @@
 static uint32_t internal_scale=1;
 #include "gcnllr/native_gx.h"
 #include "gamecube_input.hpp"
+#include "gamecube_outputs.hpp"
 #include "keyboard_mouse_input.hpp"
 #include "memory.hpp"
 #include "texture_encode.hpp"
@@ -1205,6 +1206,8 @@ int start(const GcnllrNativeGxConfig* input) {
                 throw std::runtime_error("Unable to load Mouse + Keyboard bindings");
         }
         SDL_SetMainReady();
+        if (std::getenv("GCNLLR_LOCAL_PAIR"))
+            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
         SDL_SetHint("GCNLLR_RENDER_HIDDEN",input->hidden ? "1" : "0");
         SDL_SetHint("GCNLLR_GX_FILL_WINDOW",
             std::getenv("GCNLLR_DISPLAY_FILL_WINDOW") || std::getenv("GCNLLR_DISPLAY_PIXEL_ASPECT") ? "1" : "0");
@@ -1282,7 +1285,10 @@ int start(const GcnllrNativeGxConfig* input) {
 #endif
         if (!compatible) throw std::runtime_error("Requested native GPU backend is unavailable");
         if (input->hidden) SDL_HideWindow(info.window);
-        else place_playtest_window(info.window);
+        else {
+            gcnllr::outputs::place(info.window);
+            place_playtest_window(info.window);
+        }
         }
         gcnllr::gpu_bridge::initialize();
         settle_render_identity();

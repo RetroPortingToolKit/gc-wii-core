@@ -88,6 +88,9 @@ static void exi_update_interrupts(GcnExi* exi) {
         if (ch < 2u && exi->card[ch] && gcn_memcard_interrupt_set(exi->card[ch]))
             exi->channels[ch].csr |= GCN_EXI_CSR_EXIINT;
 
+        /* The serial port on EXI0 device 2 signals EXI2. */
+        if(ch==2 && exi->adapter && (exi->adapter->interrupt & exi->adapter->mask))
+            exi->channels[ch].csr |= GCN_EXI_CSR_EXIINT;
         u32 csr = exi->channels[ch].csr;
         if (((csr & GCN_EXI_CSR_EXIINT) && (csr & GCN_EXI_CSR_EXIINTMASK)) ||
             ((csr & GCN_EXI_CSR_TCINT)  && (csr & GCN_EXI_CSR_TCINTMASK))  ||
@@ -233,6 +236,7 @@ static void write_csr(GcnExi* exi, u32 ch, u32 value) {
      * device transaction. */
     u32 cs = csr_chip_select(c->csr);
     if (cs != exi->prev_cs[ch]) {
+        if (!ch && exi->adapter) exi->adapter->region=0;
         /* M4: drive the memory card's SetCS across its own selection edge (the
          * card is device 0 = chip-select one-hot 1). Selecting resets the card's
          * byte position; DESELECTING commits any pending erase/program
@@ -448,11 +452,15 @@ static int memcard_transfer(GcnExi* exi, const GcnExiAccess* access, u32 ch, u32
     return dma ? 1 : 0;
 }
 
+#include "exi_bba.inc"
+
 /* Route a started transfer to the selected device. Returns 1 if the transfer
  * raises TCINT (a non-delayed device completes immediately; the memcard only on
  * DMA — see memcard_transfer). Chip-select is one-hot: 1=dev0, 2=dev1, 4=dev2. */
 static int device_transfer(GcnExi* exi, const GcnExiAccess* access, u32 ch, u32 cs,
                            u32 rw, bool dma, u32 len, u64 clock_hz) {
+    if (!ch && cs==4u && exi->adapter)
+        return bba_transfer(exi,access,rw,dma,len);
     if (ch == 0u && cs == 2u) {                        /* mask ROM / RTC / SRAM */
         ipl_transfer(exi, access, ch, rw, dma, len, clock_hz);
         return 1;

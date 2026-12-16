@@ -126,7 +126,16 @@ typedef void (*GcnExiTraceIrqFn)(void* user, int level);
 typedef void (*GcnExiTraceCardFn)(void* user, u32 pc, u32 channel, u32 command,
     u32 rw, bool dma, u32 address, u32 length, u32 data);
 
+/* The paired adapter has no host network interface. Keep its entire bus
+ * state and pending outbound frames together for checkpoint capture. */
+typedef struct GcnBba {
+    u8 mx[4096],fifo[1536],outbound[16384];
+    u32 address,queued;
+    u8 endpoint,region,interrupt,mask;
+} GcnBba;
+
 typedef struct GcnExi {
+    GcnBba* adapter;
     GcnExiChannel channels[GCN_EXI_CHANNELS];
 
     /* IPL device backing (channel 0, chip-select bit 1 = device index 1). */
@@ -174,6 +183,9 @@ typedef struct GcnExi {
     GcnExiTraceCardFn trace_card;
     void* trace_user;
 } GcnExi;
+
+void gcn_exi_attach_bba(GcnExi*,GcnBba*,u8 endpoint);
+void gcn_exi_bba_receive(GcnExi*,const u8* frame,u32 size);
 
 /* Initialise all channels (reset CSR: ch0 EXTINT; ch1 EXTINT|CS=1; ch2 idle;
  * EXT is computed on read, never latched). */
