@@ -114,6 +114,48 @@ string(REPLACE "${_gcnllr_present}"
 
   uint32_t viewport_width = surface_width;]=]
   _gcnllr_gpu "${_gcnllr_gpu}")
+# The final scanout fit is recomp-presentation-core's adaptive layout: the
+# same rounded aspect fit, now shared with the pointer mapping (pointer.hpp).
+set(_gcnllr_fit [=[  uint32_t viewport_width = surface_width;
+  uint32_t viewport_height = std::min<uint32_t>(
+      surface_height, std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(viewport_width) *
+                                                                               static_cast<double>(content_height) /
+                                                                               static_cast<double>(content_width)))));
+  if (viewport_height == surface_height) {
+    viewport_width = std::min<uint32_t>(
+        surface_width, std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(viewport_height) *
+                                                                                static_cast<double>(content_width) /
+                                                                                static_cast<double>(content_height)))));
+  }
+
+  return {
+      .left = static_cast<float>((surface_width - viewport_width) / 2),
+      .top = static_cast<float>((surface_height - viewport_height) / 2),
+      .width = static_cast<float>(viewport_width),
+      .height = static_cast<float>(viewport_height),
+      .znear = 0.f,
+      .zfar = 1.f,
+  };]=])
+string(FIND "${_gcnllr_gpu}" "${_gcnllr_fit}" _gcnllr_fit_first)
+string(FIND "${_gcnllr_gpu}" "${_gcnllr_fit}" _gcnllr_fit_last REVERSE)
+if(_gcnllr_fit_first EQUAL -1 OR NOT _gcnllr_fit_first EQUAL _gcnllr_fit_last)
+  message(FATAL_ERROR "Pinned native presentation fit differs")
+endif()
+string(REPLACE "${_gcnllr_fit}" [=[  if (surface_width > INT_MAX || surface_height > INT_MAX || content_width > INT_MAX || content_height > INT_MAX) {
+    return {};
+  }
+  const auto layout = retro::presentation::compute_adaptive_presentation_layout(
+      static_cast<int>(surface_width), static_cast<int>(surface_height),
+      static_cast<int>(content_width), static_cast<int>(content_height));
+  return {
+      .left = static_cast<float>(layout.x),
+      .top = static_cast<float>(layout.y),
+      .width = static_cast<float>(layout.width),
+      .height = static_cast<float>(layout.height),
+      .znear = 0.f,
+      .zfar = 1.f,
+  };]=] _gcnllr_gpu "${_gcnllr_gpu}")
+string(PREPEND _gcnllr_gpu "#include <climits>\n#include <retro_presentation/layout.hpp>\n")
 set(_gcnllr_viewport "Viewport calculate_present_viewport(")
 string(REPLACE "${_gcnllr_viewport}"
   "static std::atomic<uint32_t> g_fixed_present_aspect;\n\nvoid set_fixed_present_aspect(uint32_t width, uint32_t height) noexcept {\n  g_fixed_present_aspect.store(width && height ? (width << 16) | height : 0, std::memory_order_relaxed);\n}\n\n${_gcnllr_viewport}"
@@ -164,6 +206,7 @@ list(REMOVE_ITEM _gcnllr_core_sources lib/webgpu/gpu.cpp)
 list(APPEND _gcnllr_core_sources "${_gcnllr_gpu_path}")
 set_property(TARGET aurora_core PROPERTY SOURCES "${_gcnllr_core_sources}")
 target_include_directories(aurora_core PRIVATE "${GXRUNTIME_DIR}/graphics/aurora/lib/webgpu")
+target_link_libraries(aurora_core PRIVATE retro-runtime::presentation)
 
 # Reuse Aurora's readback queue for an opt-in capture of the actual composed
 # backbuffer. The ordinary debugger screenshot still reads the guest XFB.
