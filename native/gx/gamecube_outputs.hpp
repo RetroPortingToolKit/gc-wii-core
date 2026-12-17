@@ -59,8 +59,34 @@ inline void place(SDL_Window* window) {
     if(!SDL_GetDisplayUsableBounds(display,&work))return;
     int width=0,height=0;
     SDL_GetWindowSize(window,&width,&height);
-    const int offset=std::max(0,work.w-width-24);
-    SDL_SetWindowPosition(window,work.x+12+(*pair=='2'?offset:0),
-                          work.y+std::max(48,(work.h-height)/2));
+    const char* count=std::getenv("GCNLLR_LAN_COUNT");
+    const int total=count ? std::clamp(std::atoi(count),2,8) : 2;
+    const auto monitors=devices(false);
+    int index=0, windows=0;
+    for(int i=1;i<=total;++i) {
+        const auto key=std::getenv(("GCNLLR_DISPLAY_OUTPUT_"+std::to_string(i)).c_str());
+        auto target=SDL_GetPrimaryDisplay();
+        if(key) for(const auto& d:monitors) if(d.id && d.key==key)target=d.id;
+        if(target==display) {
+            if(i==*pair-'0')index=windows;
+            ++windows;
+        }
+    }
+    windows=std::max(1,windows);
+    const int cols=windows<=2 ? windows : windows<=4 ? 2 : windows<=6 ? 3 : 4;
+    const int rows=(windows+cols-1)/cols;
+    const int cell_w=work.w/cols,cell_h=work.h/rows;
+    int top=32,left=8,bottom=8,right=8;
+    SDL_GetWindowBordersSize(window,&top,&left,&bottom,&right);
+    const int space_w=std::max(1,cell_w-left-right-12);
+    const int space_h=std::max(1,cell_h-top-bottom-12);
+    if(width>space_w || height>space_h) {
+        const double ratio=std::min(double(space_w)/width,double(space_h)/height);
+        width=std::max(1,int(width*ratio));
+        height=std::max(1,int(height*ratio));
+        SDL_SetWindowSize(window,width,height);
+    }
+    SDL_SetWindowPosition(window,work.x+(index%cols)*cell_w+(cell_w-width)/2,
+                          work.y+(index/cols)*cell_h+(cell_h-height+top-bottom)/2);
 }
 }

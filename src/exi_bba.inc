@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
- * Paired MX98730 controller. Register layout and EXI transaction semantics
+ * Virtual MX98730 controller. Register layout and EXI transaction semantics
  * checked against Dolphin's Core/HW/EXI/EXI_DeviceEthernet.{h,cpp}.
- * Each endpoint is wired only to its partner in the same session.
+ * The local cable or hub is isolated to a single session.
  */
 enum { MX_CONTROL=0, MX_FILTER=1, MX_IMR=8, MX_IR=9, MX_BASE=10,
        MX_WP=22, MX_RP=24, MX_LAST=26, MX_MAC=32, MX_LINK=49,
