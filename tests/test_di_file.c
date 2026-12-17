@@ -66,11 +66,11 @@ int main(int argc,char** argv) {
     int closed=fclose(file);file=NULL;CHECK(!closed);
     CHECK(cpu_init(&cpu));gcn_di_init_model(&di,true);
     CHECK(gcn_di_set_disc(&di,argv[1]) && di.disc_size==offset+32);
-    FILE* mounted=di.disc_file;
-    CHECK(!gcn_di_set_disc(&di,argv[2]) && di.disc_file==mounted && di.disc_size==offset+32);
+    FILE* mounted=di.source.context;
+    CHECK(!gcn_di_set_disc(&di,argv[2]) && di.source.context==mounted && di.disc_size==offset+32);
     file=create_new(empty);CHECK(file);empty_created=1;
     closed=fclose(file);file=NULL;CHECK(!closed);
-    CHECK(!gcn_di_set_disc(&di,empty) && di.disc_file==mounted && di.disc_size==offset+32);
+    CHECK(!gcn_di_set_disc(&di,empty) && di.source.context==mounted && di.disc_size==offset+32);
     gcn_di_reset_drive(&di,1);
     read_command(&di,&cpu,0xa8000040u,0);
     CHECK(di.pending_read_active && di.pending_intr==GCN_DI_INT_TCINT && di.pending_cycles<=0xffffffffu);

@@ -220,7 +220,7 @@ static u8 di_prepare_read(GcnDi* di, CPUState* cpu, u64 dvd_offset, u32 dvd_leng
     if (dvd_length == 0)
         return GCN_DI_INT_TCINT;             /* nothing to transfer; trivially done */
 
-    if (!di->disc_file) {
+    if (!di->source.read) {
         /* di_disc_inside() said yes but the handle is gone: unreachable in
          * practice (eject clears disc_present before closing the file) — loud
          * rather than a silent zero-fill if it ever happens. */
@@ -262,7 +262,7 @@ static void di_commit_pending_read(GcnDi* di, CPUState* cpu) {
     if (!dvd_length)
         return;
 
-    if (!di->disc_file) {
+    if (!di->source.read) {
         fprintf(stderr, "gcn di: BUG â€” pending read with no open disc file\n");
         return;
     }
@@ -277,18 +277,15 @@ static void di_commit_pending_read(GcnDi* di, CPUState* cpu) {
     if (avail < dvd_length)
         dvd_length = avail;
 
-    size_t got = 0;
-    if (di_file_seek(di->disc_file, (long long)dvd_offset, SEEK_SET) == 0)
-        got = fread(dst, 1, dvd_length, di->disc_file);
-    else
-        fprintf(stderr,"gcn di: cannot seek mounted disc to %llu\n",
-                (unsigned long long)dvd_offset);
-    if (got < (size_t)dvd_length)
-        /* Real hardware/Dolphin never reads short inside disc_size; the only
-         * way we land here is the file being shorter than `disc_size` said
-         * (shouldn't happen — disc_size IS the file's own on-open size) or a
-         * host I/O error. Zero-fill rather than leave stale RAM, and say so. */
-        memset(dst + got, 0, dvd_length - got);
+    if (!gcn_disc_read(&di->source, dvd_offset, dst, dvd_length)) {
+        fprintf(stderr, "gcn di: disc read failed at %llu (%u bytes)\n",
+                (unsigned long long)dvd_offset, dvd_length);
+        memset(dst, 0, dvd_length);
+        di->error_code = GCN_DI_ERR_READ_ERROR;
+        di->pending_intr = GCN_DI_INT_DEINT;
+        gcn_native_code_invalidate(dma_addr, dvd_length);
+        return;
+    }
     gcn_native_code_invalidate(dma_addr, dvd_length);
 
     /* M5 SCOPE BOUNDARY (di.h GCN_DI_APPLOADER_OFFSET): a real disc read just
@@ -523,6 +520,14 @@ void gcn_di_init_model(GcnDi* di, bool is_wii) {
  * retail only, matching every other command in this file). Opens `path`
  * read-only; NEVER reads it into RAM (di.h's pread-style contract) — only its
  * size is queried up front, for the Error #001/BlockOOB bound in di_prepare_read. */
+static bool di_read_file(void* context, uint64_t offset, void* output, size_t length) {
+    FILE* file = (FILE*)context;
+    return di_file_seek(file, (long long)offset, SEEK_SET) == 0 &&
+           fread(output, 1, length, file) == length;
+}
+
+static void di_close_file(void* context) { fclose((FILE*)context); }
+
 int gcn_di_set_disc(GcnDi* di, const char* path) {
     if (!di || !path || !*path) return 0;
 
@@ -557,23 +562,29 @@ int gcn_di_set_disc(GcnDi* di, const char* path) {
         return 0;
     }
 
-    if (di->disc_file)   /* SetDisc replaces any previously-mounted image */
-        fclose(di->disc_file);
-    di->disc_file = f;
-    di->disc_size = (u64)sz;
+    GcnDiscSource source = { f, (u64)sz, di_read_file, di_close_file };
+    if (!gcn_di_set_source(di, source)) { fclose(f); return 0; }
+    fprintf(stdout, "gcn di: disc mounted: %s (%lld bytes)\n", path, sz);
+    return 1;
+}
+
+int gcn_di_set_source(GcnDi* di, GcnDiscSource source) {
+    if (!di || !source.size || !source.read) return 0;
+    gcn_disc_close(&di->source);
+    di->source = source;
+    di->disc_size = source.size;
     di->disc_present = 1;
 
     di_set_lid_open(di);          /* :428 — CVR edge -> CVRINT */
     gcn_di_reset_drive(di, 0);    /* :430 — ResetDrive(false) => DiscChangeDetected */
     gcn_ring_event(GCN_EV_DI_MOUNT, 1u, 0u, 0u);
 
-    fprintf(stdout, "gcn di: disc mounted: %s (%lld bytes)\n", path, sz);
     return 1;
 }
 
 void gcn_di_eject_disc(GcnDi* di) {
     if (!di) return;
-    if (di->disc_file) { fclose(di->disc_file); di->disc_file = NULL; }
+    gcn_disc_close(&di->source);
     di->disc_size = 0;
     di->disc_present = 0;
 
@@ -584,7 +595,7 @@ void gcn_di_eject_disc(GcnDi* di) {
 
 void gcn_di_free(GcnDi* di) {
     if (!di) return;
-    if (di->disc_file) { fclose(di->disc_file); di->disc_file = NULL; }
+    gcn_disc_close(&di->source);
     if (s_di_journal) { fclose(s_di_journal); s_di_journal = NULL; }
 }
 
