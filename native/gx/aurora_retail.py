@@ -12,6 +12,14 @@ def once(text,old,new):
     return text.replace(old,new,1)
 
 def compose(text,root,packet_draw_state=False,draw_packet_header=None):
+    # BP 0x22 exposes three bits per texture offset. The last two encodings
+    # alias 1.0 in GeometryShaderManager and the native fallback. Normalize
+    # at decode so Aurora's specialized path sees the same six GX values.
+    for kind, shift in (('line', 16), ('point', 19)):
+        field = f'g_gxState.{kind}TexOffset'
+        bits = f'bp_get(value, 3, {shift})'
+        text = once(text, f'{field} = static_cast<GXTexOffset>({bits});',
+                    f'{field} = static_cast<GXTexOffset>(std::min<u32>({bits}, GX_TO_ONE));')
     text=once(text,'''            if (srcRow < 13) {
               tcg.src = rowToSrc[srcRow];
             }''','''            if (tgType == 2 || tgType == 3) {
