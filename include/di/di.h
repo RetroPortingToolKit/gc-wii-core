@@ -98,7 +98,7 @@
 #define GCN_DI_DI_H
 
 #include "cpu/cpu.h"
-#include <stdio.h>   /* FILE* — the mounted disc image handle */
+#include "gc_wii/disc_source.h"
 
 #define GCN_DI_BASE  0xCC006000u
 #define GCN_DI_SIZE  0x40u          /* DI register block; SI starts at 0xCC006400 */
@@ -161,6 +161,7 @@ enum {
 #define GCN_DI_ERR_MOTOR_STOPPED   0x20400u
 #define GCN_DI_ERR_NO_DISC_ID      0x20401u
 #define GCN_DI_ERR_MEDIUM_NOT_PRESENT 0x23A00u  /* medium not present / cover opened */
+#define GCN_DI_ERR_READ_ERROR      0x31100u
 #define GCN_DI_ERR_INVALID_COMMAND 0x52000u
 #define GCN_DI_ERR_NO_AUDIO_BUF    0x52001u
 #define GCN_DI_ERR_BLOCK_OOB       0x52100u  /* logical block addr OOB ("Error #001") */
@@ -240,13 +241,8 @@ typedef struct {
     GcnDiIrqFn irq;
     void*      irq_user;
 
-    /* ROADMAP M5: the mounted disc image, if any. Opened read-only by
-     * gcn_di_set_disc; borrowed by nobody else (di.c owns the handle end to
-     * end — mount replaces it, eject/shutdown closes it). Never read into RAM:
-     * every DI read command seeks+freads exactly the bytes it needs (pread-
-     * style), matching a real drive that streams off the disc rather than
-     * caching it. disc_present is the di_disc_inside() flip point. */
-    FILE* disc_file;
+    /* Host resource, excluded from snapshots. */
+    GcnDiscSource source;
     u64   disc_size;
     int   disc_present;
 } GcnDi;
@@ -271,6 +267,9 @@ void gcn_di_write(void* user, CPUState* cpu, u32 addr, u32 value, u8 size);
  * the CPU runs, GCN_DISC in boot.c) or at runtime (debug_server.c
  * "insert_disc" — the hot-swap driver for the M5 menu-reaction scenario). */
 int  gcn_di_set_disc(GcnDi* di, const char* path);
+/* Transfers ownership on success only. A borrowed context must remain
+ * alive until eject, replacement or shutdown. */
+int  gcn_di_set_source(GcnDi* di, GcnDiscSource source);
 /* Unmount (DVDInterface.cpp SetDisc(nullptr) via EjectDiscCallback:443-446).
  * A no-op (but still re-runs SetLidOpen/ResetDrive, matching Dolphin) if no
  * disc is mounted. */
