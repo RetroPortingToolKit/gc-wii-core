@@ -78,7 +78,7 @@ static void machine_finish_surface() {
     pendingSurface=nullptr;
     std::array<u32,GX_VA_MAX_ATTR> arrays{};
     for (unsigned a=GX_VA_POS;a<=GX_VA_TEX7;++a)
-        arrays[a]=surface.elements[a]*g_gxState.arrays[a].stride;
+        arrays[a]=machine_array_bytes(surface.format,a,surface.elements[a]);
     const auto frame=gfx::current_frame_id();
     const bool uploaded=frame && surface.uploadFrame==frame;
 #if GCNLLR_PERSISTENT_GEOMETRY
@@ -231,7 +231,7 @@ static void append_surface(const MachineSurface& surface) {
     append_surface_bytes(surface,batch.count);
     batch.count+=surface.count;
     for (unsigned a=GX_VA_POS;a<=GX_VA_TEX7;++a)
-        batch.arrays[a]=std::max(batch.arrays[a],u32(surface.elements[a]*g_gxState.arrays[a].stride));
+        batch.arrays[a]=std::max(batch.arrays[a],machine_array_bytes(surface.format,a,surface.elements[a]));
 }
 
 static bool machine_surface(u32 address,const u8* data,u32 size) {

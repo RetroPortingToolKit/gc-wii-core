@@ -72,7 +72,26 @@ fn estimate(@builtin(global_invocation_id) id: vec3u) {
             }
         }
     }
-    textureStore(flowOut, vec2i(id.xy), vec4f(vec2f(best), stationary, bestScore));
+    // Anchor each endpoint in turn. A symmetric match can move both
+    // samples off a thin highlight and still report a very low error.
+    // Test zero motion and one-step alternatives in both directions.
+    var reliable = bestScore < 0.085 && any(best != vec2i(0));
+    if (reliable) {
+        let fit = error_at(p, best, bounds);
+        var forward = error_at(p - best, vec2i(0), bounds);
+        var backward = error_at(p + best, vec2i(0), bounds);
+        for (var k = 0; k < 4; k++) {
+            let step = select(-1, 1, (k & 1) == 0);
+            let d = select(vec2i(step, 0), vec2i(0, step), k >= 2);
+            // p+d-(best+d) is fixed. p-d+(best+d) is fixed.
+            forward = min(forward, error_at(p + d, best + d, bounds));
+            backward = min(backward, error_at(p - d, best + d, bounds));
+        }
+        reliable = fit <= min(forward, backward) + 0.012;
+    }
+    // Preserve the scene-cut score independently from vector validity.
+    let change = select(-stationary, stationary, reliable);
+    textureStore(flowOut, vec2i(id.xy), vec4f(vec2f(best), change, bestScore));
 }
 
 @compute @workgroup_size(1)
@@ -86,7 +105,7 @@ fn scene(@builtin(global_invocation_id) id: vec3u) {
         for (var x = 0u; x < 8u; x += 1u) {
             let p = vec2i(origin + (vec2u(x, y) * 2u + 1u) * dims / 16u);
             let m = textureLoad(flow, p, 0);
-            changed += select(0u, 1u, m.z > 0.14);
+            changed += select(0u, 1u, abs(m.z) > 0.14);
             unmatched += select(0u, 1u, m.w > 0.10);
         }
     }
@@ -111,23 +130,46 @@ fn synthesize(@builtin(global_invocation_id) id: vec3u) {
     }
     let center = vec2f(p) + 0.5;
     let flowSize = vec2i(textureDimensions(flow));
-    let flowMin = vec2f(cell * flowSize / vec2i(phases.zw)) + 0.5;
-    let flowMax = vec2f((cell + vec2i(1)) * flowSize / vec2i(phases.zw)) - 0.5;
-    let flowPos = clamp(center / 8.0, flowMin, flowMax) / vec2f(flowSize);
-    let m = textureSampleLevel(flow, sampleFilter, flowPos, 0.0);
+    let first = cell * flowSize / vec2i(phases.zw);
+    let last = (cell + vec2i(1)) * flowSize / vec2i(phases.zw) - vec2i(1);
+    let tile = clamp(p / 8, first, last);
+    let m = textureLoad(flow, tile, 0);
+    // A coherent tile uses one motion vector. Never interpolate across
+    // an occlusion, a noisy neighbour or a split-screen divider.
+    var votes = 0u;
+    if (m.z > 0.0) {
+        for (var k = 0; k < 4; k++) {
+            let step = select(-1, 1, (k & 1) == 0);
+            let q = tile + select(vec2i(step, 0), vec2i(0, step), k >= 2);
+            if (all(q >= first) && all(q <= last)) {
+                let n = textureLoad(flow, q, 0);
+                if (n.z > 0.0 && all(abs(n.xy - m.xy) <= vec2f(1.0))) { votes++; }
+            }
+        }
+    }
+    if (votes < 2u) {
+        textureStore(output, p, i32(id.z), nearest);
+        return;
+    }
     let lo = vec2f(bounds.xy) + 0.5;
     let hi = vec2f(bounds.zw) + 0.5;
     let uvScale = 1.0 / vec2f(dims);
     let movedBefore = textureSampleLevel(prior, sampleFilter, clamp(center - 2.0 * time * m.xy, lo, hi) * uvScale, 0.0);
     let movedAfter = textureSampleLevel(next, sampleFilter, clamp(center + 2.0 * (1.0 - time) * m.xy, lo, hi) * uvScale, 0.0);
-    let stationary = max(max(abs(before.r - after.r), abs(before.g - after.g)), abs(before.b - after.b));
-    let mismatch = luma(abs(movedBefore.rgb - movedAfter.rgb));
-    // Fade unreliable motion per pixel. A hard cutoff at the edge of a
-    // motion tile makes the synthesized image look blocky on camera turns.
-    let confidence = smoothstep(0.018, 0.055, stationary) *
-        (1.0 - smoothstep(0.05, 0.13, m.w)) *
-        (1.0 - smoothstep(0.055, 0.20, mismatch));
-    textureStore(output, p, i32(id.z), mix(nearest, mix(movedBefore, movedAfter, time), confidence));
+    let mismatch = abs(movedBefore.rgb - movedAfter.rgb);
+    // Disoccluded samples have no reliable counterpart. Hold one source
+    // instead of partially mixing unrelated fragments.
+    let matched = max(max(mismatch.r, mismatch.g), mismatch.b) < 0.12;
+    let changed = any(abs(before.rgb - after.rgb) > vec3f(0.018));
+    // Fractional motion can blend two unrelated surfaces even when the
+    // two filtered samples agree. Require support from a real texel in
+    // the closer frame, within the original ten-pixel search window.
+    let transport = mix(movedBefore, movedAfter, time);
+    let source = select(center - 2.0 * time * m.xy, center + 2.0 * (1.0 - time) * m.xy, time > 0.5);
+    let point = vec2i(clamp(source, lo, hi));
+    let reference = select(textureLoad(prior, point, 0), textureLoad(next, point, 0), time > 0.5);
+    let supported = all(abs(transport.rgb - reference.rgb) <= vec3f(0.118));
+    textureStore(output, p, i32(id.z), select(nearest, transport, matched && changed && supported));
 }
 )";
 

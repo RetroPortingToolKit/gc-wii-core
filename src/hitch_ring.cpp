@@ -24,7 +24,19 @@ constexpr const char* reasons[]={"ready","line","cull_all","logic","dst_alpha",
     "bump_normal","high_uv","lighting_without_normal","no_fallback_scope",
     "z_texture","early_depth_alpha","array_endian","array_missing","draw_plan",
     "constants_unresolved","texgen_unsupported","index_payload","depth_form",
-    "staging_capacity","overlay","specialized_unsupported"};
+    "staging_capacity","overlay","specialized_unsupported",
+    "plan_vcd_missing",
+    "plan_projection",
+    "plan_payload_missing",
+    "plan_vcd_walk",
+    "plan_stride",
+    "plan_overrun",
+    "plan_primitive",
+    "plan_array_unresolved",
+    "plan_array_bounds",
+    "plan_genmode_cull",
+    "plan_cull",
+    "plan_empty_indices"};
 static_assert(std::size(causes)==GCN_HITCH_CAUSE_COUNT);
 static_assert(std::size(reasons)==GCN_FALLBACK_REASON_COUNT);
 // Only these causes carry a GcnFallbackReason in their detail. Other details

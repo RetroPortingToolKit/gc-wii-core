@@ -273,7 +273,27 @@ static bool machine_general_prepare(const PipelineConfig& config, GXPrimitive pr
     gcnllr::fallback::VertexMode mode;
     state.build_draw_plan_into(draw, gaps, &machine_fallback_cached, plan);
   }
-  if(!plan.ok || plan.indices.empty())return gcnllr::hitch::refuse(GCN_FALLBACK_PLAN);
+  if(!plan.ok || plan.indices.empty()) {
+    const char* reason=plan.skip_reason ? plan.skip_reason : "";
+    static constexpr struct { const char* text; GcnFallbackReason code; } plans[]={
+      {"VCD/VAT not yet seen",GCN_FALLBACK_PLAN_VCD_MISSING},
+      {"projection never captured",GCN_FALLBACK_PLAN_PROJECTION},
+      {"draw carried no payload",GCN_FALLBACK_PLAN_PAYLOAD_MISSING},
+      {"VCD/VAT walk underivable",GCN_FALLBACK_PLAN_VCD_WALK},
+      {"walk stride != frontend stride",GCN_FALLBACK_PLAN_STRIDE},
+      {"payload overrun",GCN_FALLBACK_PLAN_OVERRUN},
+      {"unsupported or empty primitive",GCN_FALLBACK_PLAN_PRIMITIVE},
+      {"indexed attr has no resolved array",GCN_FALLBACK_PLAN_ARRAY_UNRESOLVED},
+      {"indexed element outside resolved array",GCN_FALLBACK_PLAN_ARRAY_BOUNDS},
+      {"genMode culls all",GCN_FALLBACK_PLAN_GENMODE_CULL},
+      {"cull-all state",GCN_FALLBACK_PLAN_CULL},
+      {"",GCN_FALLBACK_PLAN_EMPTY_INDICES},
+    };
+    for(const auto& item:plans)
+      if(std::strcmp(reason,item.text)==0)return gcnllr::hitch::refuse(item.code);
+    if(std::strncmp(reason,"incomplete ",11)==0)return gcnllr::hitch::refuse(GCN_FALLBACK_PLAN_PRIMITIVE);
+    return gcnllr::hitch::refuse(GCN_FALLBACK_PLAN);
+  }
   if(plan.constants_unresolved)return gcnllr::hitch::refuse(GCN_FALLBACK_CONSTANTS);
   if(gaps.unsupported_texgen)return gcnllr::hitch::refuse(GCN_FALLBACK_TEXGEN);
   if (machine_fallback_index_bytes % sizeof(u16))

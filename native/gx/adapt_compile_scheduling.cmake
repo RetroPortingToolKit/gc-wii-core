@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-string(PREPEND _gcnllr_pipeline "#include \"${CMAKE_CURRENT_LIST_DIR}/compile_queue.hpp\"\n#include \"${CMAKE_CURRENT_LIST_DIR}/compile_priority.hpp\"\n#include <stdexcept>\n")
+string(PREPEND _gcnllr_pipeline "#include <gcnllr/worker_clock.hpp>\n#include \"${CMAKE_CURRENT_LIST_DIR}/compile_queue.hpp\"\n#include \"${CMAKE_CURRENT_LIST_DIR}/compile_priority.hpp\"\n#include <stdexcept>\n")
 gcnllr_draw_packet_replace(_gcnllr_pipeline "static std::atomic_bool g_pipelineThreadEnd = false;"
   "static std::atomic_bool g_pipelineThreadEnd = false;\nstatic std::atomic_bool g_pipelinePreparation{true},g_pipelineCompileFailed{false};")
 gcnllr_draw_packet_replace(_gcnllr_pipeline "static std::deque<PendingPipeline> g_pipelineQueue;"
@@ -40,7 +40,9 @@ gcnllr_draw_packet_replace(_gcnllr_pipeline [=[  if (queued && --queuedPipelines
   g_pipelineReadyCv.notify_all();]=])
 gcnllr_draw_packet_replace(_gcnllr_pipeline "  if (!g_pipelineCacheBroken && loadedCount > 0) {\n    g_gpuCachePrunePending = true;\n  }\n" "")
 gcnllr_draw_packet_replace(_gcnllr_pipeline "static void pipeline_worker() {"
-  "static void pipeline_worker(bool urgentOnly=false) {")
+  "static void pipeline_worker(bool urgentOnly=false) {\n  gcnllr::WorkerClocks::Member observation(gcnllr::compilers);")
+gcnllr_draw_packet_replace(_gcnllr_pipeline "static void pipeline_cache_writer() {"
+  "static void pipeline_cache_writer() {\n  gcnllr::WorkerClocks::Member observation(gcnllr::cache_writer);")
 # Priority follows the item taken: a draw waiting on it, or preparation, runs
 # at normal priority; other work during play runs below normal.
 gcnllr_draw_packet_replace(_gcnllr_pipeline

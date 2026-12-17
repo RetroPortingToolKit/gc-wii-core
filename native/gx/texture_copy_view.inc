@@ -75,7 +75,7 @@ fn copy_byte(address:u32,subpixel:vec2<u32>) -> u32 {
     }
     if (view.destination.w==4u) {
         if (any(id.xy>=view.destination.xy)) { return; }
-        // The width exposed by the CPU decoder includes the padded column.
+        // The CPU decoder can expose padded columns and rows.
         // Match its native-sized RGB565 image and its exact center sample.
         let point=min(id.xy,view.source.xy-vec2<u32>(1u));
         let center=point*view.scale.xy+view.scale.xy/2u;
@@ -122,8 +122,8 @@ static void prepare_texture_view_pipeline() {
 gfx::TextureHandle reinterpret_texture(const gfx::gxcore::OwnedTexture& copy,
                                        uint32_t format,uint32_t width,uint32_t height) {
     const auto& source=copy.texture;
-    const bool padded_rgb565=format==4u && copy.format==format && (copy.width&1u) &&
-        width==copy.width+1u && height==copy.height;
+    const bool padded_rgb565=gcnllr::rgb565_tile_view(copy.format,copy.width,copy.height,
+                                                       format,width,height);
     const bool logical_sample=(format==1u || (format==5u && copy.format==5u)) &&
         width==copy.width && height==copy.height;
     const bool native_size=padded_rgb565 || logical_sample;

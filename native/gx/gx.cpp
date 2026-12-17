@@ -28,6 +28,7 @@ static uint32_t internal_scale=1;
 #include "present_trace.hpp"
 #include "hitch_sink.hpp"
 #include "gx_counters.hpp"
+#include <gcnllr/worker_clock.hpp>
 #include "render_path.hpp"
 #include "gfx/pipeline_cache.hpp"
 #include <gcnllr/native_render_path.h>
@@ -596,8 +597,8 @@ std::shared_ptr<aurora::gfx::TextureRef> owned_texture(uint32_t address,uint32_t
         return t.texture;
     }
 #if GCNLLR_GPU_OWNED_TEXTURES
-    const bool padded_rgb565=format==4u && t.format==format && (t.width&1u) &&
-        width==t.width+1u && height==t.height;
+    const bool padded_rgb565=gcnllr::rgb565_tile_view(t.format,t.width,t.height,
+                                                       format,width,height);
     // The producer holds unquantized RGBA. RGB5A3 needs a decoded view,
     // never a direct binding, even when its dimensions already match.
     const bool rgb5a3=dense && format==5u && t.format==format;
@@ -613,7 +614,11 @@ std::shared_ptr<aurora::gfx::TextureRef> owned_texture(uint32_t address,uint32_t
             resident_texture_hits.fetch_add(1,std::memory_order_relaxed);
             return cached->texture;
         }
+        const auto view_start=gcnllr::gx_counters::now_ns();
         if(auto view=gcnllr::gpu_bridge::reinterpret_texture(t,format,width,height)) {
+            gcnllr::gx_counters::add(gcnllr::gx_counters::counters.reinterpret_count);
+            gcnllr::gx_counters::add(gcnllr::gx_counters::counters.reinterpret_ns,
+                                     gcnllr::gx_counters::now_ns()-view_start);
             retained.views.push_back({format,width,height,view});
             resident_texture_hits.fetch_add(1,std::memory_order_relaxed);
             return view;
@@ -1422,6 +1427,14 @@ void status(GcnllrNativeGxStatus* output) {
     namespace counted=gcnllr::gx_counters;
     const auto& c=counted::counters;
     static_assert(counted::MissKinds==GCNLLR_NATIVE_GX_TEXTURE_MISS_KINDS);
+    output->reinterpret_count=counted::get(c.reinterpret_count);
+    output->reinterpret_ns=counted::get(c.reinterpret_ns);
+    using Role=aurora::gfx::thread_cpu::Role;
+    output->render_cpu_ns=aurora::gfx::thread_cpu::cpu_us(Role::RenderWorker)*1000;
+    output->fifo_cpu_ns=aurora::gfx::thread_cpu::cpu_us(Role::GxWorker)*1000;
+    output->compile_cpu_ns=gcnllr::compilers.ns();
+    output->cache_writer_cpu_ns=gcnllr::cache_writer.ns();
+    output->blob_writer_cpu_ns=gcnllr::blob_writer.ns();
     output->palette_hits=counted::get(c.palette_hits);output->palette_uncached=counted::get(c.palette_uncached);
     output->palette_conversions=counted::get(c.palette_conversions);
     output->palette_convert_ns=counted::get(c.palette_convert_ns);output->palette_create_ns=counted::get(c.palette_create_ns);

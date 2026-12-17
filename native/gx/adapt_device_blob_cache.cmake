@@ -18,5 +18,5 @@ file(READ "${CMAKE_CURRENT_LIST_DIR}/device_blob_cache.inc" _layer)
 gcnllr_draw_packet_replace(_tail "} // namespace aurora::webgpu"
   "${_layer}\n} // namespace aurora::webgpu")
 set(_gcnllr_device_cache "${_prefix}${_tail}")
-string(PREPEND _gcnllr_device_cache "#include <algorithm>\n#include <condition_variable>\n#include <deque>\n#include <filesystem>\n#include <fstream>\n#include <memory>\n#include <thread>\n#include <unordered_map>\n#include \"${CMAKE_CURRENT_LIST_DIR}/hitch_sink.hpp\"\n")
+string(PREPEND _gcnllr_device_cache "#include <gcnllr/worker_clock.hpp>\n#include <algorithm>\n#include <condition_variable>\n#include <deque>\n#include <filesystem>\n#include <fstream>\n#include <memory>\n#include <thread>\n#include <unordered_map>\n#include \"${CMAKE_CURRENT_LIST_DIR}/hitch_sink.hpp\"\n")
 target_include_directories(aurora_core PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")

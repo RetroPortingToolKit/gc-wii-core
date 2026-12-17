@@ -4,7 +4,7 @@
 namespace {
 using DeviceBlob=std::vector<uint8_t>;
 struct BlobEntry {std::shared_ptr<DeviceBlob> bytes;uint64_t used;};
-struct BlobWrite {std::string key;std::shared_ptr<DeviceBlob> bytes;};
+struct BlobWrite {XXH128_hash_t key;std::shared_ptr<DeviceBlob> bytes;};
 std::mutex blob_mutex;
 std::condition_variable blob_ready;
 std::unordered_map<std::string,BlobEntry> blob_memory;
@@ -30,11 +30,10 @@ void remember_blob(const std::string& key,const std::shared_ptr<DeviceBlob>& byt
     blob_memory.emplace(key,BlobEntry{bytes,++blob_serial});blob_bytes+=bytes->size();
 }
 
-std::shared_ptr<DeviceBlob> read_device_blob(const std::string& key) {
+std::shared_ptr<DeviceBlob> read_device_blob(const XXH128_hash_t& hash) {
     std::lock_guard lock(cache_mutex);
     if(!cache_init())return {};
     struct Reset {~Reset(){sqlite3_reset(load_stmt);sqlite3_clear_bindings(load_stmt);}} reset;
-    const auto hash=XXH128(key.data(),key.size(),0);
     if(sqlite3_bind_blob(load_stmt,1,&hash,sizeof(hash),SQLITE_TRANSIENT)!=SQLITE_OK)return {};
     std::shared_ptr<DeviceBlob> result;
     if(sqlite3_step(load_stmt)==SQLITE_ROW) {
@@ -66,7 +65,7 @@ struct EncodedBlob {
     bool compressed{};
 };
 EncodedBlob encode_device_blob(const BlobWrite& write) {
-    EncodedBlob blob{XXH128(write.key.data(),write.key.size(),0),write.bytes,{},false};
+    EncodedBlob blob{write.key,write.bytes,{},false};
 #if defined(AURORA_CACHE_USE_ZSTD)
     const auto bound=ZSTD_compressBound(write.bytes->size());
     if(!ZSTD_isError(bound)) {
@@ -103,6 +102,7 @@ bool write_device_blob(const EncodedBlob& blob) {
 // Compression runs outside cache_mutex; the lock covers only the transaction,
 // so a load on another thread waits for SQLite work, never for ZSTD.
 void device_blob_writer() {
+    gcnllr::WorkerClocks::Member observation(gcnllr::blob_writer);
     for(;;) {
         std::deque<BlobWrite> batch;
         {
@@ -154,9 +154,10 @@ void stop_blob_writer() {
 
 size_t load_from_cache(const void* key,size_t keySize,void* value,size_t valueSize,void*) {
     if(!key)return 0;
-    if(keySize>4096) {std::lock_guard lock(blob_mutex);++blob_oversize_loads;return 0;}
     try {
-        const std::string name(static_cast<const char*>(key),keySize);
+        // Match the persisted identity. Large driver keys stay transient.
+        const auto hash=XXH128(key,keySize,0);
+        const std::string name(reinterpret_cast<const char*>(&hash),sizeof(hash));
         std::shared_ptr<DeviceBlob> bytes;
         {
             std::lock_guard lock(blob_mutex);
@@ -165,7 +166,7 @@ size_t load_from_cache(const void* key,size_t keySize,void* value,size_t valueSi
             }
         }
         if(!bytes) {
-            bytes=read_device_blob(name);
+            bytes=read_device_blob(hash);
             std::lock_guard lock(blob_mutex);
             if(bytes){++blob_sqlite_hits;remember_blob(name,bytes);}else ++blob_misses;
         }
@@ -176,15 +177,16 @@ size_t load_from_cache(const void* key,size_t keySize,void* value,size_t valueSi
 }
 void store_to_cache(const void* key,size_t keySize,const void* value,size_t valueSize,void*) {
     if(!key || (!value && valueSize))return;
-    if(keySize>4096 || valueSize>BlobMemoryLimit) {std::lock_guard lock(blob_mutex);++blob_oversize_stores;return;}
+    if(valueSize>BlobMemoryLimit) {std::lock_guard lock(blob_mutex);++blob_oversize_stores;return;}
     try {
-        std::string name(static_cast<const char*>(key),keySize);
+        const auto hash=XXH128(key,keySize,0);
+        const std::string name(reinterpret_cast<const char*>(&hash),sizeof(hash));
         auto bytes=std::make_shared<DeviceBlob>(valueSize);
         if(valueSize)std::memcpy(bytes->data(),value,valueSize);
         {
             std::lock_guard lock(blob_mutex);++blob_stores;remember_blob(name,bytes);
             if(blob_write_bytes+valueSize>BlobWriteLimit || blob_writes.size()>=BlobEntries) {++blob_dropped;return;}
-            blob_write_bytes+=valueSize;blob_writes.push_back({std::move(name),std::move(bytes)});
+            blob_write_bytes+=valueSize;blob_writes.push_back({hash,std::move(bytes)});
             ensure_blob_writer();
         }
         blob_ready.notify_one();

@@ -3,6 +3,7 @@
 #include <gcnllr/hitch_ring.h>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 namespace gcnllr::hitch {
 inline GcnHitchEmit sink{};

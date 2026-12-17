@@ -91,6 +91,12 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
   if(addr==0x50 || addr==0x60 || (addr>=0x70 && addr<=0x97))machine_invalidate_vertex_plans();''')
     text=once(text,'static void calculate_indexed_array_sizes(GXVtxFmt fmt,',
         'static void calculate_indexed_array_sizes_reference(GXVtxFmt fmt,')
+    # The reference walker and the cached surface path both collect
+    # maximum index + 1. Apply stride and VAT width once after reduction.
+    extent = "const auto& array = g_gxState.arrays[i];\n            const u32 required = (index + 1u) * array.stride;"
+    if text.count(extent) != 2:
+        raise RuntimeError("Expected GX_INDEX8 and GX_INDEX16 reference array extents")
+    text=text.replace(extent,"const u32 required = index + 1u;")
     marker='static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange,'
     # One forward declaration and a later body; insert before the declaration.
     position=text.index(marker)

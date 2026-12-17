@@ -20,6 +20,17 @@ inline CopyLayout native_copy_layout(uint32_t format) {
     default: return {};
     }
 }
+// Both views address the same 4x4 RGB565 tile payload. Logical width
+// and height may include edge padding. Do not alias a different tile grid.
+constexpr bool rgb565_tile_view(uint32_t format,uint32_t width,uint32_t height,
+                                uint32_t view_format,uint32_t view_width,uint32_t view_height) {
+    return format==4 && view_format==4 && width && height && view_width && view_height &&
+           (width-1)/4==(view_width-1)/4 && (height-1)/4==(view_height-1)/4;
+}
+static_assert(rgb565_tile_view(4,14,18,4,16,20));
+static_assert(!rgb565_tile_view(4,14,18,4,17,20));
+static_assert(!rgb565_tile_view(4,14,18,4,16,21));
+static_assert(!rgb565_tile_view(4,14,18,5,16,20));
 inline std::vector<uint8_t> encode_native_copy(uint32_t format,uint32_t width,uint32_t height,
     std::span<const uint8_t> rgba,uint32_t render_width,uint32_t render_height) {
     const auto tile=native_copy_layout(format);

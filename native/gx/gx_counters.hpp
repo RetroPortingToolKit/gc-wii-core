@@ -26,7 +26,7 @@ struct Counters {
     std::atomic<uint64_t> static_hits{}, static_misses[MissKinds]{}, static_uncached{};
     std::atomic<uint64_t> static_creates{}, static_create_ns{};
     std::atomic<uint64_t> dynamic_palette_conversions{};
-    std::atomic<uint64_t> upload_bytes{};
+    std::atomic<uint64_t> upload_bytes{}, reinterpret_count{}, reinterpret_ns{};
     // Eager EFB texture copy (read_efb_copy): segment submit, GPU readback
     // wait and CPU encode into the guest tile layout.
     std::atomic<uint64_t> copy_segment_ns{}, copy_wait_ns{}, copy_encode_ns{};
