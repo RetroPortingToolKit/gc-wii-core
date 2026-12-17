@@ -99,6 +99,15 @@ memory manager also exposes page bounds and partial-page observations, while
 the domain scheduler supports the original four-domain callback profile and
 an explicit Wii time domain under the same cached deadline owner.
 
+## Consumer requirements
+
+The native GX service (`native/gx`) requires two shared host cores from the
+consumer, added before `native/gx/CMakeLists.txt` is included:
+`recomp-input::core` (RetroPortingToolKit/recomp-input-core) for GameCube
+controller policy and `retro-runtime::presentation`
+(RetroPortingToolKit/recomp-presentation-core) for the scanout fit and pointer
+mapping. Configuration fails without them. See `CHANGELOG.md`.
+
 ## Used by
 
 Public repositories that pin this core as a submodule today:

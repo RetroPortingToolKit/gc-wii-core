@@ -250,7 +250,6 @@ gcnllr::NativeJ3D native_j3d;
 std::array<uint8_t,64> fifo_tail{};
 std::vector<uint8_t> xfb;
 Clock::time_point last_events{};
-SDL_Gamepad* gamepad{};
 gcnllr::gamecube_input::ControllerPorts gamecube_pads;
 gcnllr::keyboard_mouse::Input mouse_controls;
 FILE* frame_times{};
@@ -364,66 +363,14 @@ void pump(bool force=false) {
             ((buttons&SDL_BUTTON_MMASK)?4u:0u),size.width,size.height,
             size.native_fb_width,size.native_fb_height,pointer_width,pointer_height);
     }
+    // Saved launcher profiles and the built-in direct-run mapping both go
+    // through the shared input policy (gamecube_input.hpp).
     const bool* keys=SDL_GetKeyboardState(nullptr);
-    if (gamecube_pads.enabled()) {
-        const bool* focused_keys = window && SDL_GetKeyboardFocus() == window ? keys : nullptr;
-        gamecube_pads.poll(focused_keys);
-        if (const int port = gamecube_pads.keyboard_port(); port >= 0)
-            mouse_controls.poll(window, focused_keys, gamecube_pads.port_input(port));
-        pad = gamecube_pads.input().ports[0];
-        return;
-    }
-    pad={}; pad.stick_x=uint8_t(128+100*(int(keys[SDL_SCANCODE_RIGHT])-int(keys[SDL_SCANCODE_LEFT])));
-    pad.stick_y=uint8_t(128+100*(int(keys[SDL_SCANCODE_UP])-int(keys[SDL_SCANCODE_DOWN])));
-    pad.substick_x=uint8_t(128+100*(int(keys[SDL_SCANCODE_L])-int(keys[SDL_SCANCODE_J])));
-    pad.substick_y=uint8_t(128+100*(int(keys[SDL_SCANCODE_I])-int(keys[SDL_SCANCODE_K])));
-    if (keys[SDL_SCANCODE_X]) pad.buttons|=0x100;
-    if (keys[SDL_SCANCODE_Z]) pad.buttons|=0x200;
-    if (keys[SDL_SCANCODE_C]) pad.buttons|=0x400;
-    if (keys[SDL_SCANCODE_V]) pad.buttons|=0x800;
-    if (keys[SDL_SCANCODE_RETURN]) pad.buttons|=0x1000;
-    if (keys[SDL_SCANCODE_A]) pad.buttons|=0x10; // Z
-    if (keys[SDL_SCANCODE_S]) { pad.buttons|=0x40; pad.trigger_l=255; }
-    if (keys[SDL_SCANCODE_D]) { pad.buttons|=0x20; pad.trigger_r=255; }
-    if (keys[SDL_SCANCODE_KP_4]) pad.buttons|=1;
-    if (keys[SDL_SCANCODE_KP_6]) pad.buttons|=2;
-    if (keys[SDL_SCANCODE_KP_2]) pad.buttons|=4;
-    if (keys[SDL_SCANCODE_KP_8]) pad.buttons|=8;
-    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=nullptr; }
-    if (!gamepad) {
-        int count=0; auto* ids=SDL_GetGamepads(&count);
-        if (ids && count) gamepad=SDL_OpenGamepad(ids[0]);
-        SDL_free(ids);
-    }
-    if (gamepad) {
-        auto axis=[&](SDL_GamepadAxis a,bool invert=false) {
-            int value=SDL_GetGamepadAxis(gamepad,a);
-            if (value>-4096 && value<4096) return uint8_t(128);
-            if (invert) value=-value;
-            return uint8_t(std::clamp(128+value/256,0,255));
-        };
-        auto pressed=[&](SDL_GamepadButton b){return SDL_GetGamepadButton(gamepad,b);};
-        auto merge_axis=[&](uint8_t& output,SDL_GamepadAxis a,bool invert=false) {
-            const auto value=axis(a,invert);if (value!=128) output=value;
-        };
-        merge_axis(pad.stick_x,SDL_GAMEPAD_AXIS_LEFTX);merge_axis(pad.stick_y,SDL_GAMEPAD_AXIS_LEFTY,true);
-        merge_axis(pad.substick_x,SDL_GAMEPAD_AXIS_RIGHTX);merge_axis(pad.substick_y,SDL_GAMEPAD_AXIS_RIGHTY,true);
-        if (pressed(SDL_GAMEPAD_BUTTON_SOUTH)) pad.buttons|=0x100;
-        if (pressed(SDL_GAMEPAD_BUTTON_EAST)) pad.buttons|=0x200;
-        if (pressed(SDL_GAMEPAD_BUTTON_WEST)) pad.buttons|=0x400;
-        if (pressed(SDL_GAMEPAD_BUTTON_NORTH)) pad.buttons|=0x800;
-        if (pressed(SDL_GAMEPAD_BUTTON_START)) pad.buttons|=0x1000;
-        if (pressed(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) pad.buttons|=0x10;
-        if (pressed(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) pad.buttons|=0x40;
-        if (pressed(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) pad.buttons|=1;
-        if (pressed(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) pad.buttons|=2;
-        if (pressed(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) pad.buttons|=4;
-        if (pressed(SDL_GAMEPAD_BUTTON_DPAD_UP)) pad.buttons|=8;
-        pad.trigger_l=std::max(pad.trigger_l,uint8_t(std::max(0,int(SDL_GetGamepadAxis(gamepad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)))/128));
-        pad.trigger_r=std::max(pad.trigger_r,uint8_t(std::max(0,int(SDL_GetGamepadAxis(gamepad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)))/128));
-        if (pad.trigger_l>=230) pad.buttons|=0x40;
-        if (pad.trigger_r>=230) pad.buttons|=0x20;
-    }
+    const bool* focused_keys = window && SDL_GetKeyboardFocus() == window ? keys : nullptr;
+    gamecube_pads.poll(focused_keys);
+    if (const int port = gamecube_pads.keyboard_port(); port >= 0 && gamecube_pads.enabled())
+        mouse_controls.poll(window, focused_keys, gamecube_pads.port_input(port));
+    pad = gamecube_pads.input().ports[0];
 }
 #if !GCNLLR_RETAIL_PIPELINE
 #include "packet_draw.inc"
@@ -1152,7 +1099,6 @@ void stop() {
         (unsigned long long)retail_texture_ids.scope_hits);
     retail_active=false;retail_texture_ids.clear();aurora::gx::recomp::clear_guest_address_resolver();
 #endif
-    if (gamepad) { SDL_CloseGamepad(gamepad);gamepad=nullptr; }
     mouse_controls.stop();
     gamecube_pads.stop();
     if (initialized) {
@@ -1200,6 +1146,8 @@ int start(const GcnllrNativeGxConfig* input) {
         if (!config.hidden && controller_profile && *controller_profile &&
             !gamecube_pads.start(controller_profile))
             throw std::runtime_error("Unable to load the GameCube controller profile");
+        if (!config.hidden && !gamecube_pads.enabled() && !gamecube_pads.start_default())
+            throw std::runtime_error("Unable to start the GameCube controller ports");
         if (const char* encoded = std::getenv("GCNLLR_KEYBOARD_MOUSE"); gamecube_pads.enabled() && encoded) {
             std::istringstream bindings(encoded);
             if (!mouse_controls.start(bindings, std::getenv("GCNLLR_MOUSE_SENSITIVITY_FILE")))

@@ -7,7 +7,20 @@ donor game executable. The package's software GX implementation remains the
 low-level reference. Machine/FIFO policy and host loading remain consumers.
 
 Include `attach.cmake` in the donor dependency build, with `GXRUNTIME_DIR`
-and its Aurora/GX targets provided by that build. The graphics ABI is declared
+and its Aurora/GX targets provided by that build. The consumer also adds its pinned
+RetroPortingToolKit shared cores first: `recomp-input::core` (recomp-input-core)
+and `retro-runtime::presentation` (recomp-presentation-core). Configuration
+fails without them.
+
+GameCube controller ports (`gamecube_input.hpp`) are an adapter over
+recomp-input-core: the core owns device selection, physical-instance transfer,
+reconnect identity, bindings and digital held state. The adapter keeps the
+control list, the existing version 1 `controllers.cfg` text format, the SDL3
+snapshot backend and the analog pad conversion (4096 stick deadzone, half-travel
+buttons, end-of-travel L/R clicks). Runs without a saved profile use the same
+policy with the built-in keyboard map plus the first connected pad on port 1.
+The final scanout fit and the pointer mapping both use the core's
+`compute_adaptive_presentation_layout`. The graphics ABI is declared
 in `include/gcnllr/native_gx.h`. ABI11 adds paired consumer memory resolution
 and reverse-address callbacks, keeping physical identities in copy/epoch
 callbacks. Consumers own memory maps, coherence, completion, scanout selection,

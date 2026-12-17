@@ -1,4 +1,11 @@
 get_filename_component(GC_WII_GX_ROOT "../.." ABSOLUTE BASE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+# Consumers add their pinned shared host cores before this file: controller
+# policy (recomp-input-core) and presentation geometry (recomp-presentation-core).
+foreach(_gc_wii_shared_core IN ITEMS recomp-input::core retro-runtime::presentation)
+  if(NOT TARGET ${_gc_wii_shared_core})
+    message(FATAL_ERROR "Add the consumer's pinned ${_gc_wii_shared_core} target before gc-wii-core native/gx")
+  endif()
+endforeach()
 if(MINGW AND TARGET aurora_core)
   # MinGW implements the COM support wrappers in comdef.h. The donor's
   # Microsoft-only support archive is unnecessary; BSTR uses oleaut32.
@@ -177,6 +184,7 @@ if(WIN32)
   set_target_properties(gcnllr-native-gx PROPERTIES PREFIX "")
 endif()
 target_compile_features(gcnllr-native-gx PRIVATE cxx_std_20)
+target_link_libraries(gcnllr-native-gx PRIVATE recomp-input::core retro-runtime::presentation)
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_NATIVE_TYPED_OUTPUT=$<BOOL:${GCNLLR_NATIVE_TYPED_OUTPUT}>)
 if(BUILD_TESTING)
   add_executable(test_native_gx_api "${CMAKE_CURRENT_LIST_DIR}/test_api.cpp")
@@ -190,8 +198,17 @@ if(BUILD_TESTING)
   add_executable(test_native_display "${GC_WII_GX_ROOT}/tests/test_native_display.cpp")
   target_include_directories(test_native_display PRIVATE "${GC_WII_GX_ROOT}/include")
   target_compile_features(test_native_display PRIVATE cxx_std_20)
-  target_link_libraries(test_native_display PRIVATE Threads::Threads)
+  target_link_libraries(test_native_display PRIVATE Threads::Threads retro-runtime::presentation)
   add_test(NAME native_display_aspect_contract COMMAND test_native_display)
+  if(TARGET SDL3::SDL3)
+    add_executable(test_gamecube_input "${GC_WII_GX_ROOT}/tests/test_gamecube_input.cpp")
+    target_include_directories(test_gamecube_input PRIVATE "${GC_WII_GX_ROOT}/include")
+    target_compile_features(test_gamecube_input PRIVATE cxx_std_20)
+    target_link_libraries(test_gamecube_input PRIVATE recomp-input::core SDL3::SDL3)
+    add_test(NAME gamecube_input_policy_contract COMMAND test_gamecube_input)
+    set_tests_properties(gamecube_input_policy_contract PROPERTIES ENVIRONMENT_MODIFICATION
+      "PATH=path_list_prepend:$<TARGET_FILE_DIR:gcnllr-native-gx>")
+  endif()
   add_executable(test_native_gui_program "${GC_WII_GX_ROOT}/tests/test_native_gui_program.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/native_scene.cpp" "${CMAKE_CURRENT_LIST_DIR}/native_gui.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/native_gui_program.cpp")
