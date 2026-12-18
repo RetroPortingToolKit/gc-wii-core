@@ -24,7 +24,7 @@ namespace {
 std::array<wgpu::ComputePipeline,2> pipelines;
 wgpu::Buffer storage,readback;
 uint64_t capacity{};
-#if !GCNLLR_RETAIL_PIPELINE && !GCNLLR_NATIVE_DRAW_SINK
+#if !GCNLLR_NATIVE_DRAW_SINK
 wgpu::RenderPipeline restore_pipeline;
 #endif
 }
@@ -101,7 +101,7 @@ std::vector<uint32_t> read_depth(uint32_t& width,uint32_t& height) {
     return read_depth_words(width,height,false);
 }
 
-#if !GCNLLR_RETAIL_PIPELINE && !GCNLLR_NATIVE_DRAW_SINK
+#if !GCNLLR_NATIVE_DRAW_SINK
 bool checkpoint_efb_supported(uint32_t* width,uint32_t* height) {
     const auto& color=gpu::g_frameBuffer;
     const auto& depth=gpu::g_depthBuffer;
@@ -202,7 +202,7 @@ bool restore_efb(const EfbCheckpoint& image) {
 
 void release_depth() {
     pipelines={};storage={};readback={};capacity=0;
-#if !GCNLLR_RETAIL_PIPELINE && !GCNLLR_NATIVE_DRAW_SINK
+#if !GCNLLR_NATIVE_DRAW_SINK
     restore_pipeline={};
 #endif
 }

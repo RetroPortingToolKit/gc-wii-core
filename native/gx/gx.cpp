@@ -1604,7 +1604,7 @@ int present_spans(const GcnllrNativeGxScanoutSpan* plan,uint32_t count,uint32_t 
         return present_impl(nullptr,width,height,width*2,{},spans)?1:-1;
     } catch(const std::exception& e){fail(e.what());return -1;}
 }
-#if !GCNLLR_RETAIL_PIPELINE && !GCNLLR_NATIVE_DRAW_SINK
+#if !GCNLLR_NATIVE_DRAW_SINK
 #include "checkpoint.inc"
 #endif
 #if GCNLLR_RETAIL_PIPELINE
@@ -1810,7 +1810,7 @@ void gcnllr::draw_mouse_settings() {
         mouse_controls.close_settings();
 }
 extern "C" GCNLLR_EXPORT const GcnllrNativeGxCheckpointApi* gcnllr_native_gx_get_checkpoint_api(uint32_t abi) {
-#if !GCNLLR_RETAIL_PIPELINE && !GCNLLR_NATIVE_DRAW_SINK
+#if !GCNLLR_NATIVE_DRAW_SINK
     if(abi==GCNLLR_NATIVE_GX_CHECKPOINT_ABI && checkpoint_supported())return &checkpoint_api;
 #else
     (void)abi;

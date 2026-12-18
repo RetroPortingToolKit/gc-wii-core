@@ -60,7 +60,7 @@ struct DisplaySpan {EncodedImageHandle image;uint32_t source,destination,size;st
 bool present_display_spans(const std::vector<DisplaySpan>&,uint32_t width,uint32_t height);
 std::vector<uint8_t> read_efb(uint32_t& width,uint32_t& height);
 std::vector<uint32_t> read_depth(uint32_t& width,uint32_t& height);
-#if !GCNLLR_RETAIL_PIPELINE && !GCNLLR_NATIVE_DRAW_SINK
+#if !GCNLLR_NATIVE_DRAW_SINK
 struct EfbCheckpoint {
     uint32_t width{},height{};
     std::vector<uint8_t> rgba;
