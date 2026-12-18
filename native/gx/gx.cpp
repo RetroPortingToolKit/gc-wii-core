@@ -377,11 +377,32 @@ void update_wide_target() {
         aspect_width,aspect_height,w.max_dimension);
     const auto now=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
     // A window drag settles for 250 ms before the EFB is reallocated.
+    const bool first=!w.settler.started;
     if(!w.settler.sample(size,now,250))return;
     const bool wide=gcnllr::wide_target::wide(size,gcnllr::efb_width,gcnllr::efb_height,w.scale);
-    aurora::window::set_frame_buffer_aspect_override(wide ? gcnllr::wide_target::aurora_aspect(size) : 0.f);
-    wide_override_set=wide;
     std::fprintf(stderr,"[native-gx] widescreen EFB target %ux%u\n",size.width,size.height);
+    if(first) {
+        // Start: settle_framebuffer opens the first real frame on the new target.
+        aurora::window::set_frame_buffer_aspect_override(wide ? gcnllr::wide_target::aurora_aspect(size) : 0.f);
+        wide_override_set=wide;
+        return;
+    }
+    // A live change replaces the EFB, depth and resolve attachments. Nothing
+    // recorded against the old attachments may share a command list with the
+    // new ones (D3D12 device loss, 2026-12-18). Forced pumps run after
+    // present_impl drained or serviced the FIFO (and may hold the recording
+    // lock), so submit the open frame, resize synchronously, then continue.
+    if(!frame_open)return;
+    try {
+        gcnllr::gpu_bridge::finish();
+        aurora::window::set_frame_buffer_aspect_override(wide ? gcnllr::wide_target::aurora_aspect(size) : 0.f);
+        wide_override_set=wide;
+        const auto window=aurora::window::get_window_size();
+        aurora::webgpu::resize_swapchain(window.fb_width,window.fb_height,window.native_fb_width,window.native_fb_height);
+        ++efb_generation;
+        frame_open=aurora::gfx::begin_frame(true);
+        if(!frame_open)throw std::runtime_error("Widescreen EFB continuation failed");
+    } catch(const std::exception& e) {fail(e.what());}
 }
 void pump(bool force=false) {
     if (!initialized || (!force && Clock::now()-last_events<std::chrono::milliseconds(4))) return;
