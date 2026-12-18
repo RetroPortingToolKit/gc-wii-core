@@ -2,6 +2,19 @@
 
 Consumer-visible changes that require action when bumping this core.
 
+## Widescreen host target
+
+- With widescreen selected (`GCNLLR_DISPLAY_FILL_WINDOW` or
+  `GCNLLR_DISPLAY_PIXEL_ASPECT`), the GameCube EFB is rendered at
+  round(640 x scale x expansion) by 480 x scale instead of a stretched 4:3
+  target. `GCNLLR_DISPLAY_ASPECT` fixes the expansion; otherwise it follows
+  the presented window and settles 250 ms after a resize. Rollback builds
+  keep the first target. Off is unchanged. `GCNLLR_WIDE_TARGET=0` restores
+  the stretched target for comparison.
+- Guest coordinates, copy sizes and RAM-visible bytes keep their logical
+  dimensions. The display copy averages each logical column's host span.
+  Owned texture views sample logical centers on a non-integer axis.
+
 ## Shared input and presentation cores (gc-wii-core#24)
 
 - `native/gx` now requires the consumer to add the `recomp-input::core` and

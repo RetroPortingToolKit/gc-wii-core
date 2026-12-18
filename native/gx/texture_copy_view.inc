@@ -13,11 +13,21 @@ struct CopyView {
 @group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm,write>;
 @group(0) @binding(2) var<uniform> view: CopyView;
 
+// A zero scale marks an axis whose copy is not a whole-number multiple of
+// the logical size (a widescreen target). That axis samples each logical
+// texel's center, like the CPU copy encoder; other axes are unchanged.
+fn view_scale() -> vec2<u32> {
+    return max(view.scale.xy,vec2<u32>(1u));
+}
+fn source_texel(point:vec2<u32>,offset:vec2<u32>) -> vec2<u32> {
+    let centered=((2u*point+vec2<u32>(1u))*textureDimensions(input_texture))/(2u*view.source.xy);
+    return select(point*view.scale.xy+offset,centered,view.scale.xy==vec2<u32>(0u));
+}
 fn source_color(block:u32,pixel:u32,subpixel:vec2<u32>) -> vec4<u32> {
     let block_coordinate=vec2<u32>(block%view.source.z,block/view.source.z)*view.tile.xy;
     let within_block=vec2<u32>(pixel%view.tile.x,pixel/view.tile.x);
     let point=min(block_coordinate+within_block,view.source.xy-vec2<u32>(1u));
-    return vec4<u32>(textureLoad(input_texture,vec2<i32>(point*view.scale.xy+subpixel),0)*255.0+0.5);
+    return vec4<u32>(textureLoad(input_texture,vec2<i32>(source_texel(point,subpixel)),0)*255.0+0.5);
 }
 
 fn copy_byte(address:u32,subpixel:vec2<u32>) -> u32 {
@@ -78,16 +88,16 @@ fn copy_byte(address:u32,subpixel:vec2<u32>) -> u32 {
         // The CPU decoder can expose padded columns and rows.
         // Match its native-sized RGB565 image and its exact center sample.
         let point=min(id.xy,view.source.xy-vec2<u32>(1u));
-        let center=point*view.scale.xy+view.scale.xy/2u;
+        let center=source_texel(point,view.scale.xy/2u);
         let color=vec3<u32>(textureLoad(input_texture,vec2<i32>(center),0).rgb*255.0+0.5);
         let quantized=color>>vec3<u32>(3u,2u,3u);
         let expanded=(quantized<<vec3<u32>(3u,2u,3u))|(quantized>>vec3<u32>(2u,4u,2u));
         textureStore(output_texture,vec2<i32>(id.xy),vec4<f32>(vec3<f32>(expanded)/255.0,1.0));
         return;
     }
-    if (any(id.xy>=view.destination.xy*view.scale.xy)) { return; }
-    let texel=id.xy/view.scale.xy;
-    let subpixel=id.xy%view.scale.xy;
+    if (any(id.xy>=view.destination.xy*view_scale())) { return; }
+    let texel=id.xy/view_scale();
+    let subpixel=id.xy%view_scale();
     var intensity:u32;
     var alpha:u32;
     if (view.destination.w==0u) {
@@ -131,18 +141,21 @@ gfx::TextureHandle reinterpret_texture(const gfx::gxcore::OwnedTexture& copy,
     // Sampling an sRGB view would linearize the packed color bytes.
     if(format==5u && source->format!=wgpu::TextureFormat::RGBA8Unorm &&
        source->format!=wgpu::TextureFormat::BGRA8Unorm)return {};
-    if(!logical_sample && (source->size.width%copy.width || source->size.height%copy.height))return {};
     const auto src_tile=native_copy_layout(copy.format),dst_tile=native_copy_layout(format);
     if(!src_tile.bytes)return {};
     const auto tiles=[](uint32_t n,uint32_t tile){return (n+tile-1u)/tile;};
-    const uint32_t scale_x=source->size.width/copy.width,scale_y=source->size.height/copy.height;
-    const uint32_t view_scale_x=native_size?1u:scale_x,view_scale_y=native_size?1u:scale_y;
+    // Whole-number axes keep their scaled view. A widescreen target's copy
+    // (non-integer horizontal ratio) samples logical texel centers on that
+    // axis (scale 0 in the shader) and produces a logical-width view.
+    const uint32_t scale_x=source->size.width%copy.width?0u:source->size.width/copy.width;
+    const uint32_t scale_y=source->size.height%copy.height?0u:source->size.height/copy.height;
+    const uint32_t view_scale_x=native_size||!scale_x?1u:scale_x,view_scale_y=native_size||!scale_y?1u:scale_y;
     const std::array<uint32_t,16> values{copy.width,copy.height,tiles(copy.width,src_tile.width),copy.format,
         width,height,tiles(width,dst_tile.width),format,
         src_tile.width,src_tile.height,src_tile.bytes,0,
         scale_x,scale_y,0,0};
     wgpu::Limits limits{};
-    if((!logical_sample && (!scale_x || !scale_y)) || !gpu::g_device.GetLimits(&limits) ||
+    if(source->size.width<copy.width || source->size.height<copy.height || !gpu::g_device.GetLimits(&limits) ||
        width>limits.maxTextureDimension2D/view_scale_x || height>limits.maxTextureDimension2D/view_scale_y)return {};
     const wgpu::Extent3D size{width*view_scale_x,height*view_scale_y,1};
     constexpr auto storage_format=wgpu::TextureFormat::RGBA8Unorm;

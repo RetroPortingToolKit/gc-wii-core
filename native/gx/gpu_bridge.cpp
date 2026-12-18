@@ -5,6 +5,7 @@
 extern "C" bool gcnllr_gx_rollback_copies;
 #include "display_aspect.hpp"
 #include "efb_geometry.hpp"
+#include "wide_target.hpp"
 #include "webgpu/gpu_prof.hpp"
 #include "present_trace.hpp"
 #include "hitch_sink.hpp"
@@ -173,6 +174,10 @@ static uint64_t color_copies{},color_scanouts{},color_observations{};
 struct DisplayBand {
     gfx::TextureHandle texture;
     uint32_t width{},height{},first_row{},capture_rows{},scale{},source_x{},source_y{};
+    // Host columns: full EFB width, logical copy origin, the sampled
+    // texture's first host column and the band's host width. At whole-number
+    // scales efb_host_width==640*scale and host_width==width*scale.
+    uint32_t efb_host_width{},logical_x{},host_origin_x{},host_width{};
     wgpu::TextureView raster_view;
     uint32_t filter_step{1},origin_x{},minimum_y{},maximum_y{};
     std::shared_ptr<const PresentationFrame> presentation;
@@ -214,7 +219,7 @@ void submit_copies() {
     }
 #endif
 }
-static constexpr size_t display_param_words=GCNLLR_NATIVE_TYPED_OUTPUT ? 12 : (GCNLLR_GPU_OWNED_DISPLAY ? 16 : 8);
+static constexpr size_t display_param_words=GCNLLR_NATIVE_TYPED_OUTPUT ? 12 : (GCNLLR_GPU_OWNED_DISPLAY ? 20 : 12);
 
 static wgpu::Buffer display_parameters(const DisplayBand& band,
                                        [[maybe_unused]] std::array<uint32_t,2> range={}) {
@@ -230,6 +235,7 @@ static wgpu::Buffer display_parameters(const DisplayBand& band,
         ,band.source_rows,std::bit_cast<uint32_t>(band.yscale),range[0],range[1]
         ,std::bit_cast<uint32_t>(band.artwork),0,0,0
 #endif
+        ,band.efb_host_width,band.logical_x,band.host_origin_x,band.host_width
     };
 
 #endif
@@ -342,21 +348,41 @@ static constexpr char display_sampling_shader[]=R"(
 )"
 #if GCNLLR_GPU_OWNED_DISPLAY
 R"(
-struct CopyParameters { weights: vec4<u32>, geometry: vec4<u32>, stretch: vec4<u32>, artwork: vec4<f32> };
+struct CopyParameters { weights: vec4<u32>, geometry: vec4<u32>, stretch: vec4<u32>, artwork: vec4<f32>,
+    columns: vec4<u32> };
 )"
 #else
 R"(
-struct CopyParameters { weights: vec4<u32>, geometry: vec4<u32> };
+struct CopyParameters { weights: vec4<u32>, geometry: vec4<u32>, columns: vec4<u32> };
 )"
 #endif
 R"(
 @group(0) @binding(2) var<uniform> parameters: CopyParameters;
+// Widescreen target: logical column x covers host columns
+// [floor(c*W/640), floor((c+1)*W/640)) of the EFB (columns.x = W), less the
+// sampled texture's first host column (columns.z). Rows keep the whole-number
+// scale. Guest bytes keep the logical width; only the footprint widens.
+fn wide_rgb(x: i32,row: i32,scale: i32) -> vec3<i32> {
+    let column=u32(x)+parameters.columns.y;
+    let first=i32((column*parameters.columns.x)/640u)-i32(parameters.columns.z);
+    let last=i32(((column+1u)*parameters.columns.x)/640u)-i32(parameters.columns.z);
+    var sum=vec3<f32>(0.0);
+    for (var dy=0;dy<scale;dy++) {
+        for (var dx=first;dx<last;dx++) {
+            sum+=textureLoad(src,vec2<i32>(dx,row+dy),0).rgb;
+        }
+    }
+    return vec3<i32>(sum*(255.0/f32((last-first)*scale))+0.5);
+}
 fn rgb(x: i32,y: i32) -> vec3<i32> {
     let scale=i32(parameters.geometry.z);
     let source=parameters.geometry.w;
     let height=i32(parameters.weights.w>>16u);
     let origin=(vec2<i32>(x,clamp(y,0,height-1))+
                 vec2<i32>(i32(source&65535u),i32(source>>16u)))*scale;
+    if (parameters.columns.x!=u32(640*scale)) {
+        return wide_rgb(x,origin.y,scale);
+    }
     if (scale==1) {
         return vec3<i32>(textureLoad(src,origin,0).rgb*255.0+0.5);
     }
@@ -433,7 +459,7 @@ fn host_rgb(x: i32, y: i32, capture_height: i32) -> vec3<i32> {
 }
 fn host_color(position: vec2<u32>) -> vec3<i32> {
     let scale=parameters.geometry.z;
-    if (scale==1u) { return filtered(i32(position.x),i32(position.y)); }
+    if (scale==1u && parameters.columns.x==640u) { return filtered(i32(position.x),i32(position.y)); }
     // Keep individual EFB samples and apply the display filter at the
     // finer texel spacing. The packed XFB encoder uses the guest spacing.
     let capture_height=i32((parameters.weights.w>>16u)*scale);
@@ -453,7 +479,9 @@ fn host_color(position: vec2<u32>) -> vec3<i32> {
     if (any(id.xy>=textureDimensions(dst))) { return; }
     let pos=id.xy+parameters.stretch.zw;
     let fraction=parameters.artwork.x;
-    let extent=parameters.geometry.xy*parameters.geometry.z;
+    // Host extent: the band's host width (wider than width*scale on a
+    // widescreen target) and its whole-number scaled rows.
+    let extent=vec2<u32>(parameters.columns.w,parameters.geometry.y*parameters.geometry.z);
     let uv=(vec2f(pos)+0.5)/vec2f(extent);
     let edge=(1.0-fraction)*0.5;
     if (fraction>0.0 && (uv.x<edge || uv.x>1.0-edge)) {
@@ -746,11 +774,17 @@ static gfx::TextureHandle acquire_display_surface(uint32_t width,uint32_t height
     return surface;
 }
 #endif
+// Logical EFB rectangle on the current host target. Edges map separately,
+// so a widescreen target (non-integer horizontal scale) tiles exactly; at
+// whole-number scales the result equals the former origin/size products.
+static gfx::ClipRect efb_host_rect(uint32_t x,uint32_t y,uint32_t width,uint32_t height) {
+    const auto& fb=gpu::g_frameBuffer;
+    const auto r=wide_target::host_rect(x,y,width,height,efb_width,efb_height,fb.size.width,fb.size.height);
+    return {r.x,r.y,r.width,r.height};
+}
 static void record_copy_clear(const gxruntime::gxcore::EfbCopyCommand& copy) {
     if (!copy.clear || (!copy.color_update && !copy.alpha_update && !copy.depth_update)) return;
-    const auto& fb=gpu::g_frameBuffer;
-    const gfx::ClipRect rect{int(copy.src_x*fb.size.width/efb_width),int(copy.src_y*fb.size.height/efb_height),
-        int(copy.width*fb.size.width/efb_width),int(copy.height*fb.size.height/efb_height)};
+    const gfx::ClipRect rect=efb_host_rect(copy.src_x,copy.src_y,copy.width,copy.height);
     const unsigned key=unsigned(copy.color_update)|unsigned(copy.alpha_update)*2|unsigned(copy.depth_update)*4;
     auto& pipeline=clear_pipelines[key];
     if (!pipeline) pipeline=gfx::clear::create_pipeline({.msaaSamples=gpu::g_graphicsConfig.msaaSamples,
@@ -868,11 +902,15 @@ void record_display_copy(const gxruntime::gxcore::EfbCopyCommand& copy,const Dis
     band.artwork=artwork_fraction;
     artwork_fraction=0.f;
     const auto& fb=gpu::g_frameBuffer;
-    const gfx::ClipRect capture_rect{int(copy.src_x*fb.size.width/640),int(capture_y*fb.size.height/480),
-        int(copy.width*fb.size.width/640),int(capture_height*fb.size.height/480)};
-    if (fb.size.width%640 || fb.size.height%480 || fb.size.width/640!=fb.size.height/480)
-        throw std::runtime_error("Display copy requires an integer-scaled GameCube EFB");
-    band.capture_rows=capture_height;band.scale=fb.size.width/640;
+    const gfx::ClipRect capture_rect=efb_host_rect(copy.src_x,capture_y,copy.width,capture_height);
+    // Whole-number vertical scale; the width is that scale times 640, or
+    // wider for a widescreen target. Guest bytes keep the logical size.
+    const uint32_t vertical_scale=wide_target::display_scale(fb.size.width,fb.size.height,640,480);
+    if (!vertical_scale)
+        throw std::runtime_error("Display copy requires a whole-number vertical GameCube EFB scale");
+    band.capture_rows=capture_height;band.scale=vertical_scale;
+    band.efb_host_width=fb.size.width;band.logical_x=copy.src_x;
+    band.host_origin_x=uint32_t(capture_rect.x);band.host_width=uint32_t(capture_rect.width);
     band.source_x=band.source_y=0;band.offset=offset;band.direct=false;
 #if GCNLLR_DIRECT_DISPLAY_COPY
     const auto& resolved=gpu::g_graphicsConfig.msaaSamples>1 ? gpu::g_frameBufferResolved : fb;
@@ -886,7 +924,7 @@ void record_display_copy(const gxruntime::gxcore::EfbCopyCommand& copy,const Dis
     if (band.direct) {
         ++direct_display_bands;
         reserve_display_storage(maximum_batch_bytes);
-        band.source_x=copy.src_x;band.source_y=capture_y;
+        band.source_x=copy.src_x;band.source_y=capture_y;band.host_origin_x=0;
         // Seal and resolve the preceding EFB pass without allocating a crop
         // texture. This compute observes the source before any following clear.
         gfx::machine_seal_display_source(capture_rect);
@@ -909,8 +947,7 @@ void record_display_copy(const gxruntime::gxcore::EfbCopyCommand& copy,const Dis
         gfx::resolve_pass(band.texture,capture_rect,false,false,false,{},0,GX_TF_RGBA8);
     }
     if (copy.clear && (copy.color_update || copy.alpha_update || copy.depth_update)) {
-        const gfx::ClipRect clear_rect{int(copy.src_x*fb.size.width/640),int(copy.src_y*fb.size.height/480),
-            int(copy.width*fb.size.width/640),int(copy.height*fb.size.height/480)};
+        const gfx::ClipRect clear_rect=efb_host_rect(copy.src_x,copy.src_y,copy.width,copy.height);
         const unsigned key=unsigned(copy.color_update)|unsigned(copy.alpha_update)*2|unsigned(copy.depth_update)*4;
         auto& pipeline=clear_pipelines[key];
         if (!pipeline) pipeline=gfx::clear::create_pipeline({.msaaSamples=gpu::g_graphicsConfig.msaaSamples,
@@ -1223,15 +1260,17 @@ void clear_efb(const gxruntime::gxcore::EfbCopyCommand& copy) {
         pass.End();const auto commands=encoder.Finish();gpu::g_queue.Submit(1,&commands);
     });
 }
-static void prepare_scanout(uint32_t width,uint32_t height,uint32_t scale=1) {
+// host_width: the retained display's host columns (a widescreen target is
+// wider than width*scale); zero keeps width*scale.
+static void prepare_scanout(uint32_t width,uint32_t height,uint32_t scale=1,uint32_t host_width=0) {
     validate_submission();
 #if !GCNLLR_QUEUED_PRESENT
     submit_copies();
 #endif
     if (!width || !height || width>640 || height>576 || (width&1))
         throw std::runtime_error("Invalid VI scanout");
-    width*=scale;
-    height*=scale;
+    const auto host=wide_target::scanout_size(width,height,scale,host_width);
+    width=host.width;height=host.height;
     // The previous present must be submitted before its texture is updated.
     // Queue ordering then protects the previous frame without a GPU idle wait.
 #if !GCNLLR_QUEUED_PRESENT
@@ -1623,7 +1662,7 @@ bool present_display_copy(const EncodedImageHandle& image,uint32_t width,uint32_
     if(!image || image->width!=width || image->height!=height)return false;
 #if GCNLLR_GPU_OWNED_DISPLAY
     if(image->color) {
-        prepare_scanout(width,height,image->color->scale);
+        prepare_scanout(width,height,image->color->scale,image->color->host_width);
         ++color_scanouts;
         return queue_scanout_packet([image](wgpu::CommandEncoder& encoder,const gpu::TextureWithSampler& target,
                                             wgpu::Origin3D offset) {

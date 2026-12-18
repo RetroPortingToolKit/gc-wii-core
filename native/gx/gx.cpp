@@ -14,6 +14,7 @@ static uint32_t internal_scale=1;
 #include "pointer.hpp"
 #include "gpu_bridge.hpp"
 #include "efb_geometry.hpp"
+#include "wide_target.hpp"
 #include "native_scene.hpp"
 #include "native_gui.hpp"
 #include "native_gui_effects.hpp"
@@ -110,6 +111,8 @@ void publish_efb_copy_memory(uint32_t,const void*,uint32_t,uint32_t,uint32_t,uin
 void efb_copy_memory_stats(uint64_t*,uint64_t*);
 }
 namespace aurora::gx::fifo { void drain(); }
+// Defined in the adapted Aurora device source (gcnllr_native_gx_request_rollback).
+extern "C" bool gcnllr_gx_rollback_copies;
 namespace {
 constexpr uint32_t guest_gpu_address_mask=GC_WII_GX_WII ? 0x00ffffffu:0x001fffffu;
 using Clock = std::chrono::steady_clock;
@@ -345,9 +348,46 @@ bool resolve(void*,uint32_t address,uint32_t size,DolGuestAddressSpace space,
     *out={memory.bytes,address,size,memory.available,space,resource};
     return true;
 }
+// Widescreen host target (wide_target.hpp). Enabled only when the player
+// selected widescreen (the same selection that gives the guest its pixel
+// aspect). Off never calls Aurora's aspect override, so the EFB keeps its
+// whole-number 4:3 target. Guest coordinates and copy sizes never change.
+struct WideTarget {
+    bool enabled{};
+    bool latch{};                       // rollback snapshots need a fixed EFB size
+    uint32_t scale{1},fixed_width{},fixed_height{},max_dimension{};
+    gcnllr::wide_target::Settler settler;
+};
+WideTarget wide_host_target;
+bool wide_override_set{};               // survives a retained-host restart
+void update_wide_target() {
+    auto& w=wide_host_target;
+    if(!w.enabled || (w.latch && w.settler.started))return;
+    uint32_t aspect_width=w.fixed_width,aspect_height=w.fixed_height;
+    if(!aspect_width || !aspect_height) {
+        int pw=0,ph=0;
+        auto* window=aurora::window::get_sdl_window();
+        if(!window || !SDL_GetWindowSizeInPixels(window,&pw,&ph) || pw<=0 || ph<=0)return;
+        const auto viewport=aurora::webgpu::calculate_present_viewport(pw,ph,pw,ph);
+        aspect_width=uint32_t(viewport.width);aspect_height=uint32_t(viewport.height);
+        if(!aspect_width || !aspect_height)return;
+    }
+    const auto size=gcnllr::wide_target::target(gcnllr::efb_width,gcnllr::efb_height,w.scale,
+        aspect_width,aspect_height,w.max_dimension);
+    const auto now=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
+    // A window drag settles for 250 ms before the EFB is reallocated.
+    if(!w.settler.sample(size,now,250))return;
+    const bool wide=gcnllr::wide_target::wide(size,gcnllr::efb_width,gcnllr::efb_height,w.scale);
+    aurora::window::set_frame_buffer_aspect_override(wide ? gcnllr::wide_target::aurora_aspect(size) : 0.f);
+    wide_override_set=wide;
+    std::fprintf(stderr,"[native-gx] widescreen EFB target %ux%u\n",size.width,size.height);
+}
 void pump(bool force=false) {
     if (!initialized || (!force && Clock::now()-last_events<std::chrono::milliseconds(4))) return;
     last_events=Clock::now();
+    // Forced pumps run at start and after each present: the EFB is only
+    // reallocated at a frame boundary, never inside a guest frame.
+    if (force) update_wide_target();
     for (const auto* event=aurora_update();event && event->type!=AURORA_NONE;++event)
         if (event->type==AURORA_EXIT) state.quit=1;
     auto& pad=state.pad;
@@ -1180,6 +1220,11 @@ int start(const GcnllrNativeGxConfig* input) {
         }
         aurora::webgpu::set_fixed_present_aspect(present_width,present_height);
         gcnllr::gpu_bridge::set_default_aspect(present_width,present_height);
+        wide_host_target={};
+        wide_host_target.fixed_width=present_width;wide_host_target.fixed_height=present_height;
+        if(const char* selection=std::getenv("GCNLLR_WIDE_TARGET"); !selection || std::strcmp(selection,"0"))
+            wide_host_target.enabled=!GCNLLR_NATIVE_TYPED_OUTPUT && !GC_WII_GX_WII &&
+                (std::getenv("GCNLLR_DISPLAY_FILL_WINDOW") || std::getenv("GCNLLR_DISPLAY_PIXEL_ASPECT"));
         SDL_SetHint("GCNLLR_VALIDATE_GPU",std::getenv("GCNLLR_GPU_VALIDATE") ? "1" : "0");
 #ifdef _WIN32
         HMODULE module{};char path[32768]{};
@@ -1251,9 +1296,20 @@ int start(const GcnllrNativeGxConfig* input) {
         mode.fbWidth=mode.viWidth=640;mode.efbHeight=mode.xfbHeight=mode.viHeight=480;
         VIConfigure(&mode);
         if(GCNLLR_NATIVE_TYPED_OUTPUT) {aurora_set_frame_buffer_scale(1.0f);internal_scale=1;}
-        else aurora_set_frame_buffer_scale(float(gcnllr::gpu_bridge::efb_scale(std::getenv("GCNLLR_EFB_SCALE"))));
+        else {
+            wide_host_target.scale=gcnllr::gpu_bridge::efb_scale(std::getenv("GCNLLR_EFB_SCALE"));
+            aurora_set_frame_buffer_scale(float(wide_host_target.scale));
+            wgpu::Limits limits{};
+            wide_host_target.max_dimension=aurora::webgpu::g_device.GetLimits(&limits)?limits.maxTextureDimension2D:0u;
+            if(!wide_host_target.max_dimension)wide_host_target.enabled=false;
+            wide_host_target.latch=gcnllr_gx_rollback_copies;
+        }
+        // A retained host that ran widescreen before must not carry it into Off.
+        if(wide_override_set) {aurora::window::set_frame_buffer_aspect_override(0.f);wide_override_set=false;}
         /* The machine owns its physical EFB; resizing the presentation window
-         * must not expand its raster grid to the host window's aspect. */
+         * must not expand its raster grid to the host window's aspect. Only
+         * a widescreen selection widens the host grid (update_wide_target);
+         * guest EFB coordinates stay 640x480. */
         aurora::window::set_frame_buffer_aspect_fit(true);
         aurora_set_frame_interpolation(false);
         aurora_set_bloom(false);aurora_set_far_blur(false);aurora_set_ambient_occlusion(false);
