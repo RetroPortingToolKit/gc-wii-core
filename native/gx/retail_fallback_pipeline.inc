@@ -2,14 +2,30 @@
 // Same translation unit as the pipeline-cache owner. The general material key
 // is per draw; only normalized raster state and module variants key pipelines.
 namespace aurora::gx {
+// Logic operations with a blend equation (adapt_window.cmake maps the same
+// set in to_blend_state). Each is exact for channels at zero or full scale,
+// the values masks and stencil-like passes write; between those, AND, OR and
+// XOR follow Dolphin's blend approximations. GX blend factor numbering:
+// 2/3 as a source factor read the destination colour (DSTCLR/INVDSTCLR).
+static bool retail_logic_blend(u32 op,u32& src,u32& dst) {
+  switch(op) {
+  case GX_LO_CLEAR:src=0;dst=0;return true;  // 0
+  case GX_LO_AND:src=2;dst=0;return true;    // s*d
+  case GX_LO_COPY:src=1;dst=0;return true;   // s
+  case GX_LO_NOOP:src=0;dst=1;return true;   // d
+  case GX_LO_XOR:src=3;dst=3;return true;    // s(1-d)+d(1-s)
+  case GX_LO_OR:src=3;dst=1;return true;     // s(1-d)+d
+  default:return false;
+  }
+}
 uint32_t retail_general_reason(const PipelineConfig& config) {
   const auto& shader = config.shaderConfig;
   if(config.dstAlpha!=UINT32_MAX && config.alphaUpdate && !webgpu::g_dualSourceBlendingSupported)
     return GCN_FALLBACK_DST_ALPHA;
   // Match the exact renderer's supported logic-op mapping. Other logic ops
   // are also unsupported by that renderer and stay a named residual class.
-  if(config.blendMode==GX_BM_LOGIC && config.blendOp!=GX_LO_CLEAR &&
-      config.blendOp!=GX_LO_COPY && config.blendOp!=GX_LO_NOOP)return GCN_FALLBACK_LOGIC;
+  u32 src,dst;
+  if(config.blendMode==GX_BM_LOGIC && !retail_logic_blend(config.blendOp,src,dst))return GCN_FALLBACK_LOGIC;
   // Expanded lines carry their partner position in the extra UV slots. Until
   // a storage-input variant exists, never overwrite real UV5/6 on such a line.
   if(shader.lineMode==1 || shader.lineMode==2)
@@ -191,8 +207,8 @@ RecipeSupport retail_recipe_support(const PipelineConfig& config) {
   if (shader.attrs[GX_VA_POS].attrType == GX_NONE)
     specialized = false;
   // to_blend_state: only these logic ops have a blend mapping.
-  if (config.blendMode == GX_BM_LOGIC && config.blendOp != GX_LO_CLEAR && config.blendOp != GX_LO_COPY &&
-      config.blendOp != GX_LO_NOOP)
+  u32 logic_src, logic_dst;
+  if (config.blendMode == GX_BM_LOGIC && !retail_logic_blend(config.blendOp, logic_src, logic_dst))
     specialized = false;
   return specialized ? RecipeSupport::Specialized : RecipeSupport::GeneralOnly;
 }
@@ -227,11 +243,14 @@ gfx::gxcore::PipelineConfig retail_general_config(const PipelineConfig& config) 
   general.polygonOffsetBits=config.polygonOffsetBits;
   general.polygonOffsetScaleBits=config.polygonOffsetScaleBits;
   general.polygonOffsetClampBits=config.polygonOffsetClampBits;
-  if(config.blendMode==GX_BM_LOGIC) {
+  u32 logic_src=0,logic_dst=0;
+  if(config.blendMode==GX_BM_LOGIC && retail_logic_blend(config.blendOp,logic_src,logic_dst)) {
     key.blend_enable=true;
-    key.src_factor=config.blendOp==GX_LO_COPY ? 1u : 0u;
-    key.dst_factor=config.blendOp==GX_LO_NOOP ? 1u : 0u;
-    key.src_factor_alpha=key.src_factor;key.dst_factor_alpha=key.dst_factor;
+    key.src_factor=logic_src;
+    key.dst_factor=logic_dst;
+    // The alpha component reads alpha where the colour factor reads colour.
+    key.src_factor_alpha=logic_src==2 ? 6 : logic_src==3 ? 7 : logic_src;
+    key.dst_factor_alpha=logic_dst==2 ? 4 : logic_dst==3 ? 5 : logic_dst;
   }
   if(!key.depth_test){key.depth_func=7;key.depth_update=0;}
   if(!key.blend_enable){key.src_factor=key.src_factor_alpha=1;key.dst_factor=key.dst_factor_alpha=0;}

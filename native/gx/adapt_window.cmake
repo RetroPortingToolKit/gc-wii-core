@@ -331,6 +331,46 @@ if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
   include("${CMAKE_CURRENT_LIST_DIR}/retail_draw_packet.cmake")
 endif()
 file(READ "${GXRUNTIME_DIR}/graphics/aurora/lib/gx/gx.cpp" _gcnllr_gx)
+# Logic operations with a blend equation, matching retail_logic_blend in
+# retail_fallback_pipeline.inc (exact at zero/full-scale channels). The donor
+# maps only CLEAR, COPY and NOOP and aborts on the rest.
+gcnllr_draw_packet_replace(_gcnllr_gx "    case GX_LO_NOOP:
+      colorBlendComponent = {
+          .operation = wgpu::BlendOperation::Add,
+          .srcFactor = wgpu::BlendFactor::Zero,
+          .dstFactor = wgpu::BlendFactor::One,
+      };
+      break;
+    }"
+  "    case GX_LO_NOOP:
+      colorBlendComponent = {
+          .operation = wgpu::BlendOperation::Add,
+          .srcFactor = wgpu::BlendFactor::Zero,
+          .dstFactor = wgpu::BlendFactor::One,
+      };
+      break;
+    case GX_LO_AND:
+      colorBlendComponent = {
+          .operation = wgpu::BlendOperation::Add,
+          .srcFactor = wgpu::BlendFactor::Dst,
+          .dstFactor = wgpu::BlendFactor::Zero,
+      };
+      break;
+    case GX_LO_XOR:
+      colorBlendComponent = {
+          .operation = wgpu::BlendOperation::Add,
+          .srcFactor = wgpu::BlendFactor::OneMinusDst,
+          .dstFactor = wgpu::BlendFactor::OneMinusSrc,
+      };
+      break;
+    case GX_LO_OR:
+      colorBlendComponent = {
+          .operation = wgpu::BlendOperation::Add,
+          .srcFactor = wgpu::BlendFactor::OneMinusDst,
+          .dstFactor = wgpu::BlendFactor::One,
+      };
+      break;
+    }")
 # One polygon-offset rounding rule for the specialized and general builders.
 string(PREPEND _gcnllr_gx "#include \"${CMAKE_CURRENT_LIST_DIR}/depth_bias.hpp\"\n")
 gcnllr_draw_packet_replace(_gcnllr_gx ".depthBias = round_away_from_zero<int32_t>(depthBias),"
