@@ -77,6 +77,8 @@ using RollbackEfbHandle=std::shared_ptr<const RollbackEfb>;
 bool rollback_efb_supported();
 RollbackEfbHandle capture_rollback_efb();
 bool restore_rollback_efb(const RollbackEfbHandle&);
+// True once a rollback EFB snapshot exists; its size must then stay fixed.
+bool rollback_efb_captured();
 void release_depth();
 void clear_efb(const gxruntime::gxcore::EfbCopyCommand& copy);
 // Seal earlier draws, then record a clear before subsequent native draws or

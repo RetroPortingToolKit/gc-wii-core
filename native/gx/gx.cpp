@@ -354,7 +354,7 @@ bool resolve(void*,uint32_t address,uint32_t size,DolGuestAddressSpace space,
 // whole-number 4:3 target. Guest coordinates and copy sizes never change.
 struct WideTarget {
     bool enabled{};
-    bool latch{};                       // rollback snapshots need a fixed EFB size
+    bool latch{};                       // rollback builds: freeze at the first snapshot
     uint32_t scale{1},fixed_width{},fixed_height{},max_dimension{};
     gcnllr::wide_target::Settler settler;
 };
@@ -362,7 +362,8 @@ WideTarget wide_host_target;
 bool wide_override_set{};               // survives a retained-host restart
 void update_wide_target() {
     auto& w=wide_host_target;
-    if(!w.enabled || (w.latch && w.settler.started))return;
+    // A rollback snapshot restores only into an EFB of its own size.
+    if(!w.enabled || (w.latch && gcnllr::gpu_bridge::rollback_efb_captured()))return;
     uint32_t aspect_width=w.fixed_width,aspect_height=w.fixed_height;
     if(!aspect_width || !aspect_height) {
         int pw=0,ph=0;

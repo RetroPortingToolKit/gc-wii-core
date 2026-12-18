@@ -581,6 +581,7 @@ gfx::TextureHandle colorize_ci8(const gfx::TextureHandle& source, const GXTlutOb
 }
 #endif
 void initialize() {
+    rollback_captured=false;
     idle_dimming=false;
 #if GCNLLR_GPU_OWNED_TEXTURES
     texture_view_count=0;

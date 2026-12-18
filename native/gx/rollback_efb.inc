@@ -6,6 +6,9 @@ struct RollbackEfb {
     uint32_t scale{};
 };
 
+static bool rollback_captured{};
+bool rollback_efb_captured() {return rollback_captured;}
+
 bool rollback_efb_supported() {
     return gcnllr_gx_rollback_copies && gpu::g_graphicsConfig.msaaSamples==1 && gpu::g_frameBuffer.texture &&
         gpu::g_depthBuffer.view && gpu::g_frameBuffer.size.width &&
@@ -67,6 +70,7 @@ RollbackEfbHandle capture_rollback_efb() {
         throw;
     }
     if(!gfx::begin_frame(true))throw std::runtime_error("Rollback EFB continuation failed");
+    rollback_captured=true;
     return image;
 }
 

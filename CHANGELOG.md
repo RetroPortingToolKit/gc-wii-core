@@ -9,7 +9,7 @@ Consumer-visible changes that require action when bumping this core.
   round(640 x scale x expansion) by 480 x scale instead of a stretched 4:3
   target. `GCNLLR_DISPLAY_ASPECT` fixes the expansion; otherwise it follows
   the presented window and settles 250 ms after a resize. Rollback builds
-  keep the first target. Off is unchanged. `GCNLLR_WIDE_TARGET=0` restores
+  freeze it once the first EFB snapshot exists. Off is unchanged. `GCNLLR_WIDE_TARGET=0` restores
   the stretched target for comparison.
 - Guest coordinates, copy sizes and RAM-visible bytes keep their logical
   dimensions. The display copy averages each logical column's host span.
