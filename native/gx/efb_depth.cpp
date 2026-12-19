@@ -148,15 +148,42 @@ struct DepthWords { width: u32, data: array<u32>, }
     return gpu::g_device.CreateRenderPipeline(&desc);
 }
 
-bool restore_efb(const EfbCheckpoint& image) {
+// The guest EFB covers the same logical coordinates at every host scale.
+// Sample pixel centers and keep color paired with its exact depth word.
+static EfbCheckpoint resize_checkpoint(const EfbCheckpoint& source,uint32_t width,uint32_t height) {
+    EfbCheckpoint result;
+    result.width=width;
+    result.height=height;
+    const size_t pixels=size_t(width)*height;
+    result.rgba.resize(pixels*4);
+    result.native_depth.resize(pixels);
+    const auto sample=[](uint32_t i,uint32_t from,uint32_t to) {
+        return size_t((uint64_t(i)*from+from/2)/to);
+    };
+    for (uint32_t y=0;y<height;++y) {
+        const size_t row=sample(y,source.height,height)*source.width;
+        for (uint32_t x=0;x<width;++x) {
+            const size_t src=row+sample(x,source.width,width);
+            const size_t dst=size_t(y)*width+x;
+            std::memcpy(result.rgba.data()+4*dst,source.rgba.data()+4*src,4);
+            result.native_depth[dst]=source.native_depth[src];
+        }
+    }
+    return result;
+}
+
+bool restore_efb(EfbCheckpoint image) {
     const auto color=gpu::g_frameBuffer;
     const auto depth=gpu::g_depthBuffer;
-    const size_t pixels=size_t(color.size.width)*color.size.height;
-    if (!checkpoint_efb_supported() || !pixels || image.width!=color.size.width || image.height!=color.size.height ||
+    const size_t pixels=size_t(image.width)*image.height;
+    if (!checkpoint_efb_supported() || !pixels ||
         image.rgba.size()!=pixels*4 || image.native_depth.size()!=pixels ||
         !std::all_of(image.native_depth.begin(),image.native_depth.end(),[](uint32_t z) {
             return z<=0x3f800000u || z==0x80000000u;
-        }) || !aurora::gfx::segment_frame()) return false;
+        })) return false;
+    if (image.width!=color.size.width || image.height!=color.size.height)
+        image=resize_checkpoint(image,color.size.width,color.size.height);
+    if (!aurora::gfx::segment_frame()) return false;
 
     worker::enqueue_work([color,depth,&image] {
         if (!restore_pipeline) restore_pipeline=make_restore_pipeline(depth.format);

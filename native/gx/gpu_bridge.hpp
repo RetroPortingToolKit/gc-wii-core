@@ -68,7 +68,7 @@ struct EfbCheckpoint {
 };
 bool checkpoint_efb_supported(uint32_t* width=nullptr,uint32_t* height=nullptr);
 EfbCheckpoint capture_efb();
-bool restore_efb(const EfbCheckpoint&);
+bool restore_efb(EfbCheckpoint);
 #endif
 // Same-process immutable GPU versions, including the independent raster grid.
 // No CPU readback or loss of guest-observable EFB depth/color is involved.

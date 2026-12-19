@@ -76,11 +76,12 @@ int restore_checkpoint(const void* data,size_t size) {
     const auto* bytes=static_cast<const uint8_t*>(data);
     GxCheckpointHeader header;
     std::memcpy(&header,bytes,sizeof(header));
-    uint32_t width,height;
+    const auto width=header.width,height=header.height;
+    const uint64_t pixels=uint64_t(width)*height;
     if (header.magic!=gx_checkpoint_magic || !header.frontend_size || !header.core_size ||
-        !gcnllr::gpu_bridge::checkpoint_efb_supported(&width,&height) ||
-        header.width!=width || header.height!=height) return 0;
-    const size_t pixel_count=size_t(width)*height;
+        !gcnllr::wide_target::display_scale(width,height,gcnllr::efb_width,gcnllr::efb_height) ||
+        pixels>(size-prefix)/(2*sizeof(uint32_t))) return 0;
+    const size_t pixel_count=size_t(pixels);
     const size_t plane_size=pixel_count*sizeof(uint32_t);
     if (uint64_t(prefix)+header.frontend_size+header.core_size+uint64_t(plane_size)*2!=size) return 0;
 
@@ -116,7 +117,7 @@ int restore_checkpoint(const void* data,size_t size) {
         at+=plane_size;
         image.native_depth.resize(pixel_count);
         std::memcpy(image.native_depth.data(),at,plane_size);
-        if (!drain() || !gcnllr::gpu_bridge::restore_efb(image)) return 0;
+        if (!drain() || !gcnllr::gpu_bridge::restore_efb(std::move(image))) return 0;
 #if GCNLLR_RETAIL_PIPELINE
         // Fresh process only. The machine has materialized resident copies into
         // MEM1. Resolve array and palette addresses against the new memory map.
