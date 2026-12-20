@@ -196,6 +196,17 @@ string(REPLACE "wgpu::DawnTogglesDescriptor togglesDescriptor(" [=[if (SDL_GetHi
     }
     wgpu::DawnTogglesDescriptor togglesDescriptor(]=]
   _gcnllr_gpu "${_gcnllr_gpu}")
+set(_gcnllr_configure "g_surface.Configure(&surfaceConfiguration);")
+string(FIND "${_gcnllr_gpu}" "${_gcnllr_configure}" _gcnllr_configure_at)
+if(_gcnllr_configure_at EQUAL -1)
+  message(FATAL_ERROR "Pinned Aurora surface configuration differs")
+endif()
+string(PREPEND _gcnllr_gpu "#include \"${CMAKE_CURRENT_LIST_DIR}/hitch_sink.hpp\"\n")
+string(REPLACE "${_gcnllr_configure}" [=[{
+      gcnllr::hitch::Span configure(GCN_HITCH_SURFACE_CONFIGURE,
+          surfaceConfiguration.width, surfaceConfiguration.height);
+      g_surface.Configure(&surfaceConfiguration);
+    }]=] _gcnllr_gpu "${_gcnllr_gpu}")
 file(CONFIGURE OUTPUT "${_gcnllr_gpu_path}" CONTENT "${_gcnllr_gpu}" @ONLY)
 get_target_property(_gcnllr_core_sources aurora_core SOURCES)
 list(FIND _gcnllr_core_sources lib/webgpu/gpu.cpp _gcnllr_gpu_source_index)

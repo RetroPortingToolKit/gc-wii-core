@@ -128,11 +128,11 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
 #if GCNLLR_PERSISTENT_GEOMETRY
     const auto persistent=machine_array_binding(array.data,bytes);
     const bool epoch_version=persistent.version!=0;
-    const auto version=epoch_version ? persistent.version : gcnllr_aurora_retail_array(array.data,bytes);
+    const auto version=epoch_version ? persistent.version : gcnllr_aurora_retail_array(array.data,bytes,a);
     const bool representation_changed=epoch_versions[a]!=epoch_version;
     epoch_versions[a]=epoch_version;
 #else
-    const auto version=gcnllr_aurora_retail_array(array.data,bytes);
+    const auto version=gcnllr_aurora_retail_array(array.data,bytes,a);
     constexpr bool representation_changed=false;
 #endif
     if (representation_changed || (version && version!=versions[a])) {
@@ -301,7 +301,7 @@ extern "C" u32 gcnllr_aurora_retail_required(const u8* data,u32 size) {
 extern "C" bool gcnllr_aurora_retail_bp(uint32_t,uint32_t);
 extern "C" void gcnllr_aurora_retail_draw();
 extern "C" void gcnllr_aurora_retail_observe(const void*,uint32_t);
-extern "C" uint64_t gcnllr_aurora_retail_array(const void*,uint32_t);
+extern "C" uint64_t gcnllr_aurora_retail_array(const void*,uint32_t,uint32_t);
 #if GCNLLR_PERSISTENT_GEOMETRY
 #include "'''+(root/'persistent_geometry.hpp').as_posix()+'''"
 extern "C" bool gcnllr_aurora_geometry_epoch(const void*,uint32_t,uint32_t*,uint64_t*);

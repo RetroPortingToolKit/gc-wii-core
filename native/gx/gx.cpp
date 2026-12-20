@@ -193,12 +193,17 @@ struct MemoryEpoch {uint32_t address,size;uint64_t epoch;bool valid;};
 std::vector<MemoryEpoch> memory_epochs;
 #if GCNLLR_RETAIL_PIPELINE
 uint64_t array_read_scope{};
-bool array_writers_stopped{};
+bool array_writers_stopped{},resource_writers_stopped{};
 // The synchronous FIFO owns MEM1 until it returns or publishes an effect.
 // Worker translation and deferred materialization use their regular observers.
 struct StoppedArrayWriters {
-    StoppedArrayWriters() { array_writers_stopped=!config.pending_read && !config.memory_epoch; }
-    ~StoppedArrayWriters() { array_writers_stopped=false; }
+    StoppedArrayWriters() {
+        array_writers_stopped=!config.pending_read && !config.memory_epoch;
+#if GCNLLR_GPU_RESOURCE_EPOCHS
+        resource_writers_stopped=config.memory_epoch && !config.texture_epoch;
+#endif
+    }
+    ~StoppedArrayWriters() { array_writers_stopped=resource_writers_stopped=false; }
 };
 #endif
 void invalidate_memory_observations() {
@@ -216,8 +221,11 @@ bool observe_pending_memory(uint32_t address,uint32_t size) {
     invalidate_memory_observations();sink->memory_boundary();
     return ready;
 }
-bool memory_epoch(uint32_t address,uint32_t size,uint64_t* epoch) {
-    if(!observe_pending_memory(address,size))throw std::runtime_error("GPU memory observation failed");
+bool observed_epoch(uint32_t address,uint32_t size,uint64_t* epoch) {
+#if GCNLLR_GPU_RESOURCE_EPOCHS && GCNLLR_RETAIL_PIPELINE
+    if(!resource_writers_stopped)
+        return config.memory_epoch && config.memory_epoch(config.user,address,size,epoch);
+#endif
     // The machine tracker already versions whole pages. Share the same query
     // for texture subranges on those pages during this synchronous entry.
     // A writer still ends the entry or explicitly clears this memo below.
@@ -235,6 +243,10 @@ bool memory_epoch(uint32_t address,uint32_t size,uint64_t* epoch) {
     const bool valid=config.memory_epoch && config.memory_epoch(config.user,address,size,&value);
     if (memory_epochs.size()<64) memory_epochs.push_back({address,size,value,valid});
     *epoch=value;return valid;
+}
+bool memory_epoch(uint32_t address,uint32_t size,uint64_t* epoch) {
+    if(!observe_pending_memory(address,size))throw std::runtime_error("GPU memory observation failed");
+    return observed_epoch(address,size,epoch);
 }
 DolGuestAddressResolver resolver{};
 bool texture_epoch(uint32_t address,uint32_t size,uint64_t* epoch) {
@@ -406,12 +418,26 @@ void update_wide_target() {
 }
 void pump(bool force=false) {
     if (!initialized || (!force && Clock::now()-last_events<std::chrono::milliseconds(4))) return;
+    gcnllr::hitch::Span events(GCN_HITCH_EVENT_PUMP,force ? 1u : 0u);
     last_events=Clock::now();
     // Forced pumps run at start and after each present: the EFB is only
     // reallocated at a frame boundary, never inside a guest frame.
     if (force) update_wide_target();
-    for (const auto* event=aurora_update();event && event->type!=AURORA_NONE;++event)
+    for (const auto* event=aurora_update();event && event->type!=AURORA_NONE;++event) {
         if (event->type==AURORA_EXIT) state.quit=1;
+        if (event->type!=AURORA_SDL_EVENT)continue;
+        ++events.key;
+        switch(event->sdl.type) {
+        case SDL_EVENT_WINDOW_MOVED:events.detail|=2u;break;
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:events.detail|=4u;break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:events.detail|=8u;break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:events.detail|=16u;break;
+        case SDL_EVENT_WINDOW_MINIMIZED:events.detail|=32u;break;
+        case SDL_EVENT_WINDOW_RESTORED:events.detail|=64u;break;
+        default:break;
+        }
+    }
     auto& pad=state.pad;
     state.pointer={};
     if (config.hidden) {pad={};pad.stick_x=pad.stick_y=pad.substick_x=pad.substick_y=128;return;}
@@ -911,7 +937,8 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
     GcnllrNativeGxMemory destination{};
     if (!stride || extent>UINT32_MAX ||
         !gcnllr::gx_memory(config,command.dest_address,uint32_t(extent),destination))
-        throw std::runtime_error("Invalid native texture-copy memory layout");
+        throw std::runtime_error("Invalid native texture-copy memory layout at "+std::to_string(command.dest_address)+
+            " stride="+std::to_string(stride)+" rows="+std::to_string(rows)+" row_bytes="+std::to_string(row_bytes));
     if((!GCNLLR_GPU_OWNED_DISPLAY || GCNLLR_GPU_OWNED_TEXTURES) && config.own_copy && stride>=row_bytes) {
 #if GCNLLR_ASYNC_COPIES
         if(streamed_readbacks>=16)retire_streams(true);
@@ -1164,6 +1191,16 @@ void stop() {
     std::fprintf(stderr,"[native-retail-textures] queries=%llu reused=%llu stable_array_hits=%llu\n",
         (unsigned long long)retail_texture_ids.queries,(unsigned long long)retail_texture_ids.reused,
         (unsigned long long)retail_texture_ids.scope_hits);
+    {
+        const auto& ids=retail_texture_ids;
+        const auto& c=gcnllr::gx_counters::counters;
+        const auto get=[](const std::atomic<uint64_t>& v){return (unsigned long long)gcnllr::gx_counters::get(v);};
+        std::fprintf(stderr,"[gpu-resources] compares=%llu compare_bytes=%llu skipped_bytes=%llu refreshes=%llu "
+            "verified=%llu upload_bytes=%llu static_creates=%llu palette_conversions=%llu\n",
+            (unsigned long long)ids.comparisons,(unsigned long long)ids.compared_bytes,
+            (unsigned long long)ids.skipped_bytes,(unsigned long long)ids.refreshes,
+            (unsigned long long)ids.verified,get(c.upload_bytes),get(c.static_creates),get(c.palette_conversions));
+    }
     retail_active=false;retail_texture_ids.clear();aurora::gx::recomp::clear_guest_address_resolver();
 #endif
     mouse_controls.stop();
@@ -1491,7 +1528,10 @@ void status(GcnllrNativeGxStatus* output) {
         }
     }catch(const std::exception& e){fail(e.what());}
     std::unique_lock recording(recording_mutex,std::defer_lock);
-    if(GCNLLR_GX_COOPERATIVE_VI)recording.lock();
+    if(GCNLLR_GX_COOPERATIVE_VI && !recording.try_lock()) {
+        gcnllr::hitch::Span wait(GCN_HITCH_RECORDING_LOCK);
+        recording.lock();
+    }
     if (initialized) pump();
     const auto& cache=aurora::gfx::gxcore::texture_cache_stats();
     state.texture_generation_hits=cache.generation_hits;state.texture_hashes=cache.hashed_lookups;
@@ -1743,16 +1783,28 @@ extern "C" bool gcnllr_aurora_geometry_epoch(const void* data,uint32_t size,uint
     return texture_epoch(*address,size,epoch);
 }
 #endif
-extern "C" uint64_t gcnllr_aurora_retail_array(const void* data,uint32_t bytes) {
+static auto retail_identity(const gcnllr::RetailTextureIdentity::Key& key,const uint8_t* data,bool texture,uint32_t slot=UINT32_MAX) {
+    const auto address=key[0],size=key[1];
+    if(resource_writers_stopped) {
+        // Resolving a resident copy can publish new bytes and end the scope.
+        if(!observe_pending_memory(address,size))throw std::runtime_error("GX resource observation failed");
+        return retail_texture_ids.identify(key,data,[&](uint64_t* epoch){
+            return observed_epoch(address,size,epoch);
+        },array_read_scope,slot);
+    }
+    return retail_texture_ids.identify(key,data,[&](uint64_t* epoch){
+        return texture ? texture_epoch(address,size,epoch) : memory_epoch(address,size,epoch);
+    },0,slot);
+}
+extern "C" uint64_t gcnllr_aurora_retail_array(const void* data,uint32_t bytes,uint32_t slot) {
     if(!retail_active || !data || !bytes)return 0;
     uint32_t address;
     if(!gcnllr::gx_address(config,data,bytes,address))
         throw std::runtime_error("Native retail array exceeds consumer memory");
     const auto* begin=static_cast<const uint8_t*>(data);
     const auto identity=array_writers_stopped
-        ? retail_texture_ids.array_prefix(address,begin,bytes,array_read_scope)
-        : retail_texture_ids.identify({address,bytes,0,0,UINT32_MAX,0},begin,
-              [&](uint64_t* epoch){return memory_epoch(address,bytes,epoch);});
+        ? retail_texture_ids.array_prefix(address,begin,bytes,array_read_scope,slot)
+        : retail_identity({address,bytes,0,0,UINT32_MAX,0},begin,false,slot);
     return (uint64_t(identity.first)<<32)|identity.second;
 }
 extern "C" bool gcnllr_aurora_retail_texture(const void* data,uint32_t bytes,uint32_t width,
@@ -1760,8 +1812,8 @@ extern "C" bool gcnllr_aurora_retail_texture(const void* data,uint32_t bytes,uin
     if(!retail_active || !bytes || !data)return false;
     uint32_t address;
     if(!gcnllr::gx_address(config,data,bytes,address))return false;
-    const auto identity=retail_texture_ids.identify({address,bytes,width,height,format,mips},
-        static_cast<const uint8_t*>(data),[&](uint64_t* epoch){return texture_epoch(address,bytes,epoch);});
+    const auto identity=retail_identity({address,bytes,width,height,format,mips},
+        static_cast<const uint8_t*>(data),true);
     *id=identity.first;*version=identity.second;return true;
 }
 extern "C" void gcnllr_aurora_retail_draw() {

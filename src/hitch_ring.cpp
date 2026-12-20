@@ -18,7 +18,7 @@ constexpr const char* causes[]={"specialized_pipeline_wait","general_variant_wai
     // GCN_HITCH_HELD_FIELD records a dropped frame: a completed display copy
     // overwritten before any scanout showed it (the consumer defines it).
     "audio_throttle","cache_prune","dropped_frame","audio_underrun","fallback_draw",
-    "async_queued","fallback_refusal"};
+    "async_queued","fallback_refusal","recording_lock","event_pump","surface_configure"};
 constexpr const char* reasons[]={"ready","line","cull_all","logic","dst_alpha",
     "polygon_offset","texgen_normalize","post_matrix_index","normal_texgen",
     "bump_normal","high_uv","lighting_without_normal","no_fallback_scope",
