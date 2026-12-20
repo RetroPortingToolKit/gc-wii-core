@@ -605,6 +605,10 @@ struct RetainedCopy {
 #if GCNLLR_ASYNC_COPIES
     std::shared_ptr<StreamedBytes> stream;
 #endif
+    // For overlapping tile rows the machine owns one contiguous span.
+    // Keep the original layout for observers of the packed guest bytes.
+    uint32_t overlap_pitch{};
+    uint32_t overlap_row_bytes{};
 };
 std::mutex retained_mutex;
 std::unordered_map<uint64_t,RetainedCopy> retained_copies;
@@ -800,6 +804,19 @@ int materialize_copy(uint64_t token) {
                     bytes=aurora::gfx::gxcore::materialize_owned_texture(retained.texture);
             }
         }
+        if(retained.overlap_pitch) {
+            const auto pitch=retained.overlap_pitch;
+            const auto width=retained.overlap_row_bytes;
+            const size_t rows=1+(c.row_bytes-width)/pitch;
+            if(bytes.size()!=rows*width)
+                throw std::runtime_error("Overlapping texture geometry changed");
+            // Later rows overwrite the previous tails. Each earlier row
+            // contributes only its prefix and the last survives in full.
+            for(size_t row=1;row<rows;++row)
+                std::memmove(bytes.data()+row*pitch,bytes.data()+row*width,
+                             row+1==rows ? width : pitch);
+            bytes.resize(c.row_bytes);
+        }
         if(bytes.size()!=size_t(c.row_bytes)*c.rows)
             throw std::runtime_error("Resident copy byte geometry changed");
         // Called by the machine owner. No FIFO wait or owner round-trip is
@@ -960,7 +977,7 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
         !gcnllr::gx_memory(config,command.dest_address,uint32_t(extent),destination))
         throw std::runtime_error("Invalid native texture-copy memory layout at "+std::to_string(command.dest_address)+
             " stride="+std::to_string(stride)+" rows="+std::to_string(rows)+" row_bytes="+std::to_string(row_bytes));
-    if((!GCNLLR_GPU_OWNED_DISPLAY || GCNLLR_GPU_OWNED_TEXTURES) && config.own_copy && stride>=row_bytes) {
+    if((!GCNLLR_GPU_OWNED_DISPLAY || GCNLLR_GPU_OWNED_TEXTURES) && config.own_copy) {
 #if GCNLLR_ASYNC_COPIES
         if(streamed_readbacks>=16)retire_streams(true);
 #endif
@@ -978,12 +995,21 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
 #endif
 #endif
         if(next_copy_token==UINT64_MAX)throw std::runtime_error("GPU copy identity exhausted");
-        const GcnllrNativeGxCopy descriptor{++next_copy_token,command.dest_address,row_bytes,rows,stride,0};
+        GcnllrNativeGxCopy descriptor{++next_copy_token,command.dest_address,row_bytes,rows,stride,0};
+        if(stride<row_bytes) {
+            descriptor.stride=descriptor.row_bytes=uint32_t(extent);
+            descriptor.rows=1;
+        }
         {
             std::lock_guard lock(retained_mutex);
             invalidate_overlapping_texture_producers(descriptor);
             retained_copies.emplace(descriptor.token,RetainedCopy{descriptor,{},std::move(texture)});
-            texture_producers[descriptor.address]=descriptor.token;
+            if(stride<row_bytes && rows>1) {
+                // No decoded GPU view represents this aliased layout.
+                auto& retained=retained_copies.at(descriptor.token);
+                retained.overlap_pitch=stride;
+                retained.overlap_row_bytes=row_bytes;
+            } else texture_producers[descriptor.address]=descriptor.token;
 #if GCNLLR_ASYNC_COPIES
             retained_copies.at(descriptor.token).stream=stream;
 #endif
