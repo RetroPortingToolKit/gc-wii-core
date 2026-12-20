@@ -6,7 +6,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define GCNLLR_NATIVE_GX_ABI 14u
+#define GCNLLR_NATIVE_GX_ABI 15u
 #define GCNLLR_NATIVE_GX_COMPLETED_SCANOUT 1u
 #define GCNLLR_NATIVE_GX_RESIDENT_COPY 2u
 #define GCNLLR_NATIVE_GX_STREAMED_COPY 4u
@@ -124,6 +124,7 @@ typedef struct {
     uint64_t copy_resolve_ns,copy_segment_ns,copy_wait_ns,copy_encode_ns,copy_write_ns,owned_copy_capture_ns;
     uint64_t reinterpret_count,reinterpret_ns,render_cpu_ns,fifo_cpu_ns;
     uint64_t compile_cpu_ns,cache_writer_cpu_ns,blob_writer_cpu_ns;
+    uint64_t resource_compares,resource_compare_bytes,resource_skipped_bytes,resource_verified,resource_refreshes;
 } GcnllrNativeGxStatus;
 typedef struct {
     uint32_t abi;

@@ -38,16 +38,15 @@ std::vector<uint8_t> read_texture_rgba8(const TextureHandle& texture) {
     if(!texture || render_worker::is_worker_thread())return {};
     return read_texture_rgba8(texture->texture,texture->size,texture->format);
 }
-static std::vector<uint8_t> read_layers(std::vector<wgpu::Texture> textures,wgpu::Extent3D size,
-                                       wgpu::TextureFormat format) {
-    gcnllr::hitch::Span hitch(GCN_HITCH_READBACK);
+static std::future<std::vector<uint8_t>> queue_layers(std::vector<wgpu::Texture> textures,wgpu::Extent3D size,
+                                    wgpu::TextureFormat format) {
     if(textures.empty() || render_worker::is_worker_thread() || !size.width || !size.height ||
        textures.size()>UINT32_MAX/size.height ||
        size.width>(UINT32_MAX-255u)/4u)return {};
     const bool bgra=format==wgpu::TextureFormat::BGRA8Unorm || format==wgpu::TextureFormat::BGRA8UnormSrgb;
     if(!bgra && format!=wgpu::TextureFormat::RGBA8Unorm && format!=wgpu::TextureFormat::RGBA8UnormSrgb)return {};
     auto result=std::make_shared<ReadbackResult>();
-    render_worker::enqueue_work([textures=std::move(textures),size,bgra,result]() mutable {
+    auto read=[textures=std::move(textures),size,bgra,result]() mutable {
         // This worker exits (and destroys its TLS) before webgpu::shutdown.
         // Nothing is retained on the machine/FIFO thread across device teardown.
         static thread_local ReadbackPool pool;
@@ -104,10 +103,28 @@ static std::vector<uint8_t> read_layers(std::vector<wgpu::Texture> textures,wgpu
             }
             if(!result->done || result->rgba.empty()) {pool.buffer={};pool.capacity=0;}
         }catch(...) {result->error=std::current_exception();pool.buffer={};pool.capacity=0;}
-    });
-    render_worker::synchronize();
-    if(result->error)std::rethrow_exception(result->error);
-    return result->done?std::move(result->rgba):std::vector<uint8_t>{};
+    };
+    // Wait only for this worker item. A later present may already be queued
+    // when the machine observes the result of an earlier texture producer.
+    auto task=std::make_shared<std::packaged_task<std::vector<uint8_t>()>>(
+        [read=std::move(read),result]() mutable {
+            read();
+            if(result->error)std::rethrow_exception(result->error);
+            return result->done?std::move(result->rgba):std::vector<uint8_t>{};
+        });
+    auto transfer=task->get_future();
+    render_worker::enqueue_work([task]{(*task)();});
+    return transfer;
+}
+TextureTransfer stage_texture_rgba8(const TextureHandle& texture) {
+    if(!texture || !texture->texture)return {};
+    return queue_layers({texture->texture},texture->size,texture->format).share();
+}
+static std::vector<uint8_t> read_layers(std::vector<wgpu::Texture> textures,wgpu::Extent3D size,
+                                       wgpu::TextureFormat format) {
+    gcnllr::hitch::Span hitch(GCN_HITCH_READBACK);
+    auto transfer=queue_layers(std::move(textures),size,format);
+    return transfer.valid()?transfer.get():std::vector<uint8_t>{};
 }
 std::vector<uint8_t> read_texture_rgba8(const wgpu::Texture& texture,wgpu::Extent3D size,
                                       wgpu::TextureFormat format) {

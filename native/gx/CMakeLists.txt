@@ -71,8 +71,8 @@ option(GCNLLR_NATIVE_PIPELINE "Consolidated owner memory and FIFO ingress provid
 option(GCNLLR_COMPILED_SURFACES "Submit geometry-only display lists as prepared host surfaces" OFF)
 option(GCNLLR_PERSISTENT_GEOMETRY "Retain epoch-validated native vertex and index data on the GPU" OFF)
 if(GCNLLR_PERSISTENT_GEOMETRY AND (NOT GCNLLR_COMPILED_SURFACES OR
-   NOT GCNLLR_RENDER_PIPELINE STREQUAL "retail" OR NOT GCNLLR_GPU_VISIBLE_CACHE))
-  message(FATAL_ERROR "Persistent geometry requires compiled Aurora surfaces and visible memory epochs")
+   NOT GCNLLR_RENDER_PIPELINE STREQUAL "retail" OR (NOT GCNLLR_GPU_VISIBLE_CACHE AND NOT GCNLLR_GPU_RESOURCE_EPOCHS)))
+  message(FATAL_ERROR "Persistent geometry requires compiled Aurora surfaces and observed memory epochs")
 endif()
 option(GCNLLR_DIRECT_DISPLAY_COPY "Encode eager display copies directly from the resolved EFB" OFF)
 target_compile_definitions(aurora_gx PRIVATE GCNLLR_COMPILED_SURFACES=$<BOOL:${GCNLLR_COMPILED_SURFACES}>

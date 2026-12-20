@@ -2,11 +2,14 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <future>
 #include <vector>
 
 namespace gxruntime::gxcore {struct EfbCopyCommand;}
 namespace aurora::gfx {
 struct TextureRef;
+using TextureTransfer=std::shared_future<std::vector<uint8_t>>;
+TextureTransfer stage_texture_rgba8(const std::shared_ptr<TextureRef>& texture);
 // One packed RGBA image per immutable handle, in request order.
 std::vector<uint8_t> read_matching_textures_rgba8(
     const std::vector<std::shared_ptr<TextureRef>>& textures);

@@ -37,9 +37,7 @@ static uint32_t internal_scale=1;
 #include "fifo_worker.hpp"
 #include "ordered_effects.hpp"
 #include "gxcore_draw.hpp"
-#if GCNLLR_ASYNC_COPIES || GCNLLR_GPU_OWNED_TEXTURES
 #include "gfx/texture.hpp"
-#endif
 #include "gfx/thread_cpu.hpp"
 #include "webgpu/gpu.hpp"
 #include "window.hpp"
@@ -586,6 +584,7 @@ struct RetainedCopy {
     // Private staging only. The resident memory owner decides when (and
     // which slices of) this generation become visible in guest memory.
     std::vector<uint8_t> staged_tile{};
+    aurora::gfx::TextureTransfer transfer{};
 #if GCNLLR_GPU_OWNED_TEXTURES
     struct TextureView {
         uint32_t format,width,height;
@@ -614,6 +613,12 @@ std::mutex retained_mutex;
 std::unordered_map<uint64_t,RetainedCopy> retained_copies;
 std::unordered_map<uint32_t,uint64_t> texture_producers;
 uint64_t next_copy_token;
+// Single-owner packets only. One real observation predicts at most one
+// subsequent small copy. A prediction never publishes bytes to the guest.
+static constexpr bool stage_observed=GCNLLR_GPU_FRAME_PACKETS && GCNLLR_BATCHED_SUBMISSION &&
+    !GCNLLR_GX_FIFO_WORKER && !GCNLLR_ASYNC_COPIES;
+static GcnllrNativeGxCopy observed_texture{};
+static uint64_t staged_count{},staged_hits{};
 // Keep older handles for byte observers. A partially overwritten producer
 // can no longer provide a decoded view of the complete guest texture.
 void invalidate_overlapping_texture_producers(const GcnllrNativeGxCopy& copy) {
@@ -793,7 +798,17 @@ int materialize_copy(uint64_t token) {
                 throw std::runtime_error("Resident XFB geometry changed");
             bytes=image.yuy2;
         } else {
-            if(!retained.staged_tile.empty())bytes=retained.staged_tile;
+            if(stage_observed && !single_tile(c) && uint64_t(c.row_bytes)*c.rows<=4096 && !retained.overlap_pitch)
+                observed_texture=c;
+            if(retained.transfer.valid()) {
+                gcnllr::hitch::Span wait(GCN_HITCH_READBACK);
+                const auto& t=retained.texture;
+                const auto& rgba=retained.transfer.get();
+                if(rgba.empty())throw std::runtime_error("Observed texture readback failed");
+                bytes=gcnllr::encode_native_copy(t.format,t.width,t.height,rgba,
+                    t.texture->size.width,t.texture->size.height);
+                ++staged_hits;
+            } else if(!retained.staged_tile.empty())bytes=retained.staged_tile;
             else {
                 if(GCNLLR_GPU_FRAME_PACKETS || (group_tiles && single_tile(c)))
                     gcnllr::gpu_bridge::submit_copies();
@@ -1000,10 +1015,25 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
             descriptor.stride=descriptor.row_bytes=uint32_t(extent);
             descriptor.rows=1;
         }
+        aurora::gfx::TextureTransfer transfer;
+        if(stage_observed && observed_texture.token && observed_texture.address==descriptor.address) {
+            const auto prior=observed_texture;
+            observed_texture={};
+            if(prior.row_bytes==row_bytes && prior.rows==rows && prior.stride==stride &&
+               descriptor.token>prior.token && descriptor.token-prior.token<=64 &&
+               uint64_t(texture.texture->size.width)*texture.texture->size.height<=65536) {
+                // Order this immutable handle after its recording and before
+                // later presentation. A superseding write just drops the ticket.
+                gcnllr::gpu_bridge::submit_copies();
+                transfer=aurora::gfx::stage_texture_rgba8(texture.texture);
+                staged_count+=transfer.valid();
+            }
+        }
         {
             std::lock_guard lock(retained_mutex);
             invalidate_overlapping_texture_producers(descriptor);
-            retained_copies.emplace(descriptor.token,RetainedCopy{descriptor,{},std::move(texture)});
+            auto& inserted=retained_copies.emplace(descriptor.token,RetainedCopy{descriptor,{},std::move(texture)}).first->second;
+            inserted.transfer=std::move(transfer);
             if(stride<row_bytes && rows>1) {
                 // No decoded GPU view represents this aliased layout.
                 auto& retained=retained_copies.at(descriptor.token);
@@ -1225,6 +1255,9 @@ void stop() {
         std::lock_guard lock(retained_mutex);
         if(!retained_copies.empty())fail("GPU stopped with unresolved memory ownership");
         texture_producers.clear();retained_copies.clear();
+        if(staged_count)std::fprintf(stderr,"[native-observed-copy] staged=%llu consumed=%llu\n",
+            (unsigned long long)staged_count,(unsigned long long)staged_hits);
+        staged_count=staged_hits=0;observed_texture={};
     }
     aurora::gfx::gxcore::set_owned_texture_lookup(nullptr);
     aurora::gfx::gxcore::set_texture_dirty_epoch_observer(nullptr);
@@ -1586,6 +1619,13 @@ void status(GcnllrNativeGxStatus* output) {
     profile_report();
     *output=state;output->failed=failed.load();output->readback_ns=readback_ns.load(std::memory_order_relaxed);
     output->resident_textures=resident_textures.load(std::memory_order_relaxed);
+#if GCNLLR_RETAIL_PIPELINE
+    output->resource_compares=retail_texture_ids.comparisons;
+    output->resource_compare_bytes=retail_texture_ids.compared_bytes;
+    output->resource_skipped_bytes=retail_texture_ids.skipped_bytes;
+    output->resource_verified=retail_texture_ids.verified;
+    output->resource_refreshes=retail_texture_ids.refreshes;
+#endif
     output->resident_texture_hits=resident_texture_hits.load(std::memory_order_relaxed);
     output->resident_texture_materializations=resident_texture_materializations.load(std::memory_order_relaxed);
     output->resident_texture_incompatible=resident_texture_incompatible.load(std::memory_order_relaxed);
@@ -1825,7 +1865,10 @@ extern "C" GCNLLR_EXPORT const GcWiiNativeDisplayApi* gc_wii_native_display_get_
 #if GCNLLR_RETAIL_PIPELINE
 #if GCNLLR_PERSISTENT_GEOMETRY
 extern "C" bool gcnllr_aurora_geometry_epoch(const void* data,uint32_t size,uint32_t* address,uint64_t* epoch) {
-    if(!retail_active || !config.texture_epoch || !data || !size ||
+    // A synchronous first-write tracker supplies memory_epoch for both
+    // arrays and textures. texture_epoch falls back to it after resolving
+    // pending copies. The visibility provider has a separate callback.
+    if(!retail_active || (!config.texture_epoch && !config.memory_epoch) || !data || !size ||
        !gcnllr::gx_address(config,data,size,*address))return false;
     return texture_epoch(*address,size,epoch);
 }
