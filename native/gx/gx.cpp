@@ -842,8 +842,37 @@ void display_readback(const gxruntime::gxcore::EfbCopyCommand& copy,uint32_t des
                       uint32_t stride,float yscale,const gcnllr::gpu_bridge::DisplayCopyFilter& filter) {
     if (pending_displays.size()>=16) flush_display_copies();
     const uint32_t h=uint32_t(float(copy.height)*yscale),w=copy.width;
-    if (!w || !h || (w&1) || w>640 || h>576 || stride<w*2 || stride>2048)
-        throw std::runtime_error("Invalid guest XFB dimensions/stride");
+    if (!w || !h || (w&1) || w>640 || h>576 || (stride && stride<w*2) || stride>2048)
+        throw std::runtime_error("Invalid guest XFB dimensions/stride at "+std::to_string(destination)+
+            " source="+std::to_string(copy.src_x)+","+std::to_string(copy.src_y)+
+            " "+std::to_string(w)+"x"+std::to_string(copy.height)+" rows="+std::to_string(h)+
+            " stride="+std::to_string(stride)+" yscale="+std::to_string(yscale));
+    // Zero pitch writes every row to the same address. Resolve the full
+    // source for the vertical filter and copy-clear, then publish only the
+    // surviving row. A retained rectangular XFB cannot represent this alias.
+    if (!stride) {
+        flush_display_copies();
+        retire_streams(true);
+        const auto start=Clock::now();
+        gcnllr::gpu_bridge::record_display_copy(copy,filter,true,h,yscale);
+        const auto images=gcnllr::gpu_bridge::take_display_copies();
+        readback_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now()-start).count(),std::memory_order_relaxed);
+        if(images.size()!=1 || images.front().width!=w || !images.front().height ||
+           images.front().yuy2.size()!=size_t(w)*images.front().height*2)
+            throw std::runtime_error("GPU zero-pitch display-copy byte geometry mismatch");
+        const auto& image=images.front();
+        const size_t last=std::min(size_t(image.height-1),size_t(float(h-1)/yscale+0.5f));
+        machine_effect([&]{
+            if(!config.write_copy(config.user,destination,image.yuy2.data()+last*w*2,w*2,
+                                  GCNLLR_NATIVE_GX_COPY_DISPLAY,w,1,w*2))
+                throw std::runtime_error("Machine rejected zero-pitch XFB row");
+        });
+        invalidate_memory_observations();
+        sink->memory_boundary();
+        ++state.display_copies;
+        return;
+    }
     // Snapshot the live BP filter/clamp state with this immutable copy.
     // A programmed (or reset) all-zero filter is black, not identity.
     gcnllr::gpu_bridge::record_display_copy(copy,filter,!config.own_copy,h,yscale);
