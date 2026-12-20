@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 
 namespace gcnllr {
@@ -24,7 +25,12 @@ uint32_t retail_command_required(const uint8_t* bytes,uint32_t available,VertexS
         const uint32_t stride=count?vertex_size(op&7u):0;
         if(count && !stride)throw std::runtime_error("Retail draw has no live vertex layout");
         size=3+uint64_t(count)*stride;
-    } else throw std::runtime_error("Unsupported retail FIFO opcode");
+    } else {
+        char reason[96];
+        std::snprintf(reason,sizeof reason,"Unsupported retail FIFO opcode 0x%02X (%u bytes available)",
+                      unsigned(op),unsigned(available));
+        throw std::runtime_error(reason);
+    }
     if(size>16u*1024u*1024u)throw std::runtime_error("Retail FIFO command exceeds bounded storage");
     return uint32_t(size);
 }
