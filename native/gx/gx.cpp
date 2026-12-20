@@ -847,29 +847,21 @@ void display_readback(const gxruntime::gxcore::EfbCopyCommand& copy,uint32_t des
             " source="+std::to_string(copy.src_x)+","+std::to_string(copy.src_y)+
             " "+std::to_string(w)+"x"+std::to_string(copy.height)+" rows="+std::to_string(h)+
             " stride="+std::to_string(stride)+" yscale="+std::to_string(yscale));
-    // Zero pitch writes every row to the same address. Resolve the full
-    // source for the vertical filter and copy-clear, then publish only the
-    // surviving row. A retained rectangular XFB cannot represent this alias.
+    // With zero pitch only the final row survives. Keep that row in the
+    // ordinary GPU ownership path. Its filter may still use both neighbors
+    // and the clear must cover the complete original source rectangle.
     if (!stride) {
-        flush_display_copies();
-        retire_streams(true);
-        const auto start=Clock::now();
-        gcnllr::gpu_bridge::record_display_copy(copy,filter,true,h,yscale);
-        const auto images=gcnllr::gpu_bridge::take_display_copies();
-        readback_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            Clock::now()-start).count(),std::memory_order_relaxed);
-        if(images.size()!=1 || images.front().width!=w || !images.front().height ||
-           images.front().yuy2.size()!=size_t(w)*images.front().height*2)
-            throw std::runtime_error("GPU zero-pitch display-copy byte geometry mismatch");
-        const auto& image=images.front();
-        const size_t last=std::min(size_t(image.height-1),size_t(float(h-1)/yscale+0.5f));
-        machine_effect([&]{
-            if(!config.write_copy(config.user,destination,image.yuy2.data()+last*w*2,w*2,
-                                  GCNLLR_NATIVE_GX_COPY_DISPLAY,w,1,w*2))
-                throw std::runtime_error("Machine rejected zero-pitch XFB row");
-        });
-        invalidate_memory_observations();
-        sink->memory_boundary();
+        const uint32_t last=std::min(uint32_t(copy.height-1),uint32_t(float(h-1)/yscale+0.5f));
+        auto row=copy;
+        row.src_y+=last;
+        row.height=1;
+        row.clear=false;
+        auto taps=filter;
+        if(last)taps.clamp_top=false;
+        if(last+1<copy.height)taps.clamp_bottom=false;
+        gcnllr::gpu_bridge::record_display_copy(row,taps,!config.own_copy,1,1.f);
+        if(copy.clear)gcnllr::gpu_bridge::record_efb_clear(copy);
+        pending_displays.push_back({destination,w,1,w*2,1.f});
         ++state.display_copies;
         return;
     }
