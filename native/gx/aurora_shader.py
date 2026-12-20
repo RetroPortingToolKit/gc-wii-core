@@ -252,9 +252,16 @@ def shader(text, packet_shader_cache=False, matrix_header=None):
                     '  const auto info = build_shader_info(config);\n'
                     '  const auto matrices = retail_uniform_matrices(config, info);')
         text = once(text, '  std::string uniformPre;', '''  std::string uniformPre = fmt::format(R"(
-fn pn_pos(index: u32) -> mat3x4f {{ return ubuf.postex_mtx[{}]; }}
+fn pn_pos(index: u32) -> mat3x4f {{
+    // GX_IDENTITY (XF row 60) can also be selected by a vertex's
+    // position index. It follows the ten position and ten texture slots.
+    if (index == {}u) {{
+        return mat3x4f(vec4f(1, 0, 0, 0), vec4f(0, 1, 0, 0), vec4f(0, 0, 1, 0));
+    }}
+    return ubuf.postex_mtx[{}];
+}}
 fn pn_nrm(index: u32) -> mat3x4f {{ return ubuf.nrm_mtx[{}]; }}
-)", matrices.fullPositions ? "index" : "0u", matrices.perVertexPosition ? "index" : "0u");''')
+)", GX_IDENTITY / 3, matrices.fullPositions ? "index" : "0u", matrices.perVertexPosition ? "index" : "0u");''')
         for index in ('in_pnmtxidx', 'pnmtxidx_a', 'pnmtxidx_b'):
             reference = 'ubuf.postex_mtx[' + index + ']'
             if text.count(reference) != (2 if index == 'in_pnmtxidx' else 1):
