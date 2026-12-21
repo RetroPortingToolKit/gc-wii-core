@@ -125,7 +125,7 @@ int restore_checkpoint(const void* data,size_t size) {
         frontend->restore_checkpoint(std::move(carry));
         sink->bp=restored_sink->bp;sink->bp_seen=restored_sink->bp_seen;
         retail_texture_ids.clear();
-        color_peek_generation=depth_peek_generation=0;
+        depth_batches.clear();
 #else
         sink=std::move(restored_sink);
         frontend=std::move(restored_frontend);

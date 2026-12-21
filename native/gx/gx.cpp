@@ -13,6 +13,7 @@ static uint32_t internal_scale=1;
 #include "raster_viewport.hpp"
 #include "pointer.hpp"
 #include "gpu_bridge.hpp"
+#include <deque>
 #include "efb_geometry.hpp"
 #include "wide_target.hpp"
 #include "native_scene.hpp"
@@ -154,11 +155,13 @@ struct RecordingBatch {
 void machine_effect(std::function<void()> effect);
 void ordered_bp_effect(uint32_t reg,uint32_t value);
 void retire_streams(bool wait);
-uint64_t efb_generation=1,color_peek_generation{},depth_peek_generation{};
+uint64_t efb_generation=1;
 uint64_t rollback_session{};
-std::vector<uint8_t> color_peek;
-std::vector<uint32_t> depth_peek;
-uint32_t color_peek_width{},color_peek_height{},depth_peek_width{},depth_peek_height{};
+struct PointBatch {
+    std::vector<uint32_t> records;
+    aurora::gfx::AsyncReadback ticket;
+};
+std::deque<PointBatch> depth_batches;
 std::unique_ptr<RetailGxFrontend> frontend;
 #if GCNLLR_RETAIL_PIPELINE
 // Aurora owns all command/state/vertex work. The machine retains only the BP
@@ -425,6 +428,8 @@ void pump(bool force=false) {
         if (event->type==AURORA_EXIT) state.quit=1;
         if (event->type!=AURORA_SDL_EVENT)continue;
         ++events.key;
+        // Keep the coalesced window flags and the last SDL event type.
+        events.detail=(events.detail&0xffu)|(uint32_t(event->sdl.type)<<8);
         switch(event->sdl.type) {
         case SDL_EVENT_WINDOW_MOVED:events.detail|=2u;break;
         case SDL_EVENT_WINDOW_RESIZED:
@@ -1319,8 +1324,7 @@ int start(const GcnllrNativeGxConfig* input) {
     if(config.memory_epoch) {fail("Concurrent FIFO worker cannot use stopped-writer memory epochs");return 0;}
 #endif
     fifo_tail.fill(0);
-    ++efb_generation;color_peek_generation=depth_peek_generation=0;
-    color_peek.clear();depth_peek.clear();
+    ++efb_generation;depth_batches.clear();
     profile=std::getenv("GCNLLR_GX_PROFILE")!=nullptr;
     gpu_trace=std::getenv("GCNLLR_GPU_TRACE")!=nullptr;
     incompatible_view_count=0;
@@ -1693,33 +1697,12 @@ int peek(uint32_t depth,uint16_t x,uint16_t y,uint32_t* value) {
         try {return gcnllr::gpu_bridge::peek_scanout(x,y,value);}
         catch(const std::exception& e) {fail(e.what());return 0;}
     }
-    // Reads address the physical EFB independently of VI's scanout height.
-    // They must observe the current
-    // ordered EFB, including before the first VI presentation. Reuse a CPU
-    // download only until an accepted draw, clearing copy or new frame.
     if (x>=gcnllr::efb_width || y>=gcnllr::efb_height || depth>1) return 0;
     try {
-        if (depth) {
-            if (depth_peek_generation!=efb_generation) {
-                depth_peek=gcnllr::gpu_bridge::read_depth(depth_peek_width,depth_peek_height);
-                depth_peek_generation=efb_generation;
-            }
-            const auto sx=std::min(depth_peek_width-1,uint32_t((uint64_t(x)*2+1)*depth_peek_width/(2*gcnllr::efb_width)));
-            const auto sy=std::min(depth_peek_height-1,uint32_t((uint64_t(y)*2+1)*depth_peek_height/(2*gcnllr::efb_height)));
-            *value=depth_peek[size_t(sy)*depth_peek_width+sx];
-        } else {
-            if (color_peek_generation!=efb_generation) {
-                color_peek=gcnllr::gpu_bridge::read_efb(color_peek_width,color_peek_height);
-                color_peek_generation=efb_generation;
-            }
-            const auto sx=std::min(color_peek_width-1,uint32_t((uint64_t(x)*2+1)*color_peek_width/(2*gcnllr::efb_width)));
-            const auto sy=std::min(color_peek_height-1,uint32_t((uint64_t(y)*2+1)*color_peek_height/(2*gcnllr::efb_height)));
-            const auto* p=color_peek.data()+(size_t(sy)*color_peek_width+sx)*4;
-            *value=(uint32_t(p[3])<<24)|(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];
+        *value=gcnllr::gpu_bridge::read_point(depth,(uint32_t(x)<<16)|y);
 #if GCNLLR_RETAIL_PIPELINE
-            if((sink->bp[0x43]&7u)!=1u)*value|=0xff000000u;
+        if(!depth && (sink->bp[0x43]&7u)!=1u)*value|=0xff000000u;
 #endif
-        }
         return 1;
     } catch (const std::exception& e) {fail(e.what());return 0;}
 }
@@ -2126,6 +2109,45 @@ extern "C" GCNLLR_EXPORT int gcnllr_native_gx_view_framing(float scale,float anc
     (void)scale;(void)anchor_x;(void)anchor_y;
     return 0;
 #endif
+}
+
+// Host words per request: packed XY, Z24, opaque key. Publish only a
+// complete earlier batch. The recording thread never waits on a GPU map.
+extern "C" GCNLLR_EXPORT int gcnllr_native_gx_depth_points(uint32_t* records,uint32_t count,
+        uint32_t capacity,uint32_t* completed,uint32_t* pending) {
+    if(!initialized || failed.load() || !records || !completed || !pending || count>capacity)return 0;
+    try {
+        *completed=0;
+        PointBatch next;
+        if(count) {
+            if(fifo_worker)fifo_worker->wait(false);
+            std::unique_lock recording(recording_mutex,std::defer_lock);
+            if(GCNLLR_GX_COOPERATIVE_VI)recording.lock();
+            if(!flush_commands())return 0;
+            flush_geometry();
+            next.records.assign(records,records+count*3);
+            std::vector<uint32_t> xy(count);
+            for(uint32_t i=0;i<count;++i)xy[i]=records[i*3];
+            next.ticket=gcnllr::gpu_bridge::queue_depth_points(std::move(xy));
+        }
+        // A late frame can leave several complete batches ready together.
+        // Retire in order to the latest complete result, never mix keys
+        // or carry a permanent extra frame of lag after one slow submit.
+        while(!depth_batches.empty() && aurora::gfx::async_readback_ready(depth_batches.front().ticket)) {
+            auto& batch=depth_batches.front();
+            const auto bytes=aurora::gfx::take_async_readback(batch.ticket);
+            if(batch.records.size()>capacity*3 || bytes.size()!=batch.records.size()/3*4)
+                throw std::runtime_error("Invalid depth point result");
+            std::copy(batch.records.begin(),batch.records.end(),records);
+            *completed=uint32_t(batch.records.size()/3);
+            for(uint32_t i=0;i<*completed;++i)std::memcpy(records+3*i+1,bytes.data()+i*4,4);
+            depth_batches.pop_front();
+        }
+        *pending=uint32_t(depth_batches.size());
+        if(next.ticket)depth_batches.push_back(std::move(next));
+        if(depth_batches.size()>16)throw std::runtime_error("Deferred depth queue stopped retiring");
+        return 1;
+    } catch(const std::exception& e) {fail(e.what());return 0;}
 }
 
 extern "C" GCNLLR_EXPORT int gcnllr_native_gx_ui_transform(float sx,float sy,float ax,float ay) {

@@ -5,6 +5,8 @@
 // This uses the same GX Z24 conversion but waits for the requested GPU work,
 // rather than consuming an optional, wall-clock-throttled previous snapshot.
 #include "gpu_bridge.hpp"
+#include "efb_geometry.hpp"
+#include "async_readback.hpp"
 #include "hitch_sink.hpp"
 #include "gfx/common.hpp"
 #include "gfx/render_worker.hpp"
@@ -27,6 +29,115 @@ uint64_t capacity{};
 #if !GCNLLR_NATIVE_DRAW_SINK
 wgpu::RenderPipeline restore_pipeline;
 #endif
+}
+namespace {
+std::array<wgpu::ComputePipeline,2> point_pipelines;
+wgpu::Buffer encode_depth_points(wgpu::CommandEncoder& encoder,const wgpu::TextureView& view,
+                                 const std::vector<uint32_t>& points,bool msaa) {
+    auto& pipeline=point_pipelines[msaa];
+    if(!pipeline) {
+        std::string code="@group(0) @binding(0) var src: ";
+        code+=msaa ? "texture_depth_multisampled_2d;" : "texture_depth_2d;";
+        code+=R"(
+@group(0) @binding(1) var<storage,read_write> points: array<u32>;
+@compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if(id.x>=arrayLength(&points)){return;}
+    let xy=points[id.x];
+    let sampleZ=textureLoad(src,vec2i(i32(xy>>16u),i32(xy&65535u)),0);
+)";
+        code+=aurora::gx::UseReversedZ ? "let z=1.0-sampleZ;" : "let z=sampleZ;";
+        code+="points[id.x]=min(u32(clamp(z,0.0,1.0)*16777215.0+0.5),16777215u);}";
+        wgpu::ShaderSourceWGSL source{};source.code=code.c_str();
+        const wgpu::ShaderModuleDescriptor module_desc{.nextInChain=&source,.label="GX depth points"};
+        const auto module=gpu::g_device.CreateShaderModule(&module_desc);
+        const wgpu::ComputePipelineDescriptor desc{.label="GX depth points",.compute={.module=module,.entryPoint="main"}};
+        pipeline=gpu::g_device.CreateComputePipeline(&desc);
+    }
+    const uint64_t bytes=points.size()*4;
+    const wgpu::BufferDescriptor desc{.label="GX depth point words",
+        .usage=wgpu::BufferUsage::Storage|wgpu::BufferUsage::CopySrc,.size=bytes,.mappedAtCreation=true};
+    auto words=gpu::g_device.CreateBuffer(&desc);
+    std::memcpy(words.GetMappedRange(),points.data(),bytes);
+    words.Unmap();
+    const std::array<wgpu::BindGroupEntry,2> entries{{
+        {.binding=0,.textureView=view},{.binding=1,.buffer=words,.size=bytes}}};
+    const wgpu::BindGroupDescriptor bind_desc{.layout=pipeline.GetBindGroupLayout(0),
+        .entryCount=entries.size(),.entries=entries.data()};
+    const auto bind=gpu::g_device.CreateBindGroup(&bind_desc);
+    auto pass=encoder.BeginComputePass();
+    pass.SetPipeline(pipeline);pass.SetBindGroup(0,bind);
+    pass.DispatchWorkgroups(uint32_t((points.size()+31)/32));pass.End();
+    return words;
+}
+uint32_t point_location(uint32_t xy,const wgpu::Extent3D& size) {
+    const auto x=xy>>16,y=xy&65535;
+    if(!size.width || !size.height || x>=efb_width || y>=efb_height)
+        throw std::runtime_error("Invalid EFB point");
+    return (((2*x+1)*size.width/(2*efb_width))<<16)|((2*y+1)*size.height/(2*efb_height));
+}
+}
+
+aurora::gfx::AsyncReadback queue_depth_points(std::vector<uint32_t> points) {
+    const auto view=gpu::g_depthBuffer.view;
+    const bool msaa=gpu::g_graphicsConfig.msaaSamples>1;
+    for(auto& xy:points)xy=point_location(xy,gpu::g_depthBuffer.size);
+    auto ticket=aurora::gfx::make_point_ticket();
+    aurora::gfx::encode_point_read([ticket,view,msaa,points=std::move(points)](wgpu::CommandEncoder& encoder){
+        auto words=encode_depth_points(encoder,view,points,msaa);
+        aurora::gfx::stage_point_result(ticket,std::move(words),points.size()*4);
+    });
+    return ticket;
+}
+
+// Immediate GX peeks retain the exact stream barrier. Checkpoints still
+// use the full image path. A CPU point read maps just one packed word.
+uint32_t read_point(bool depth,uint32_t xy) {
+    if(!aurora::gfx::segment_frame())throw std::runtime_error("EFB point submission failed");
+    const bool msaa=gpu::g_graphicsConfig.msaaSamples>1;
+    const auto& color=msaa ? gpu::g_frameBufferResolved : gpu::g_frameBuffer;
+    const auto texture=color.texture;
+    const bool bgra=color.format==wgpu::TextureFormat::BGRA8Unorm;
+    const auto view=gpu::g_depthBuffer.view;
+    const auto pos=point_location(xy,depth ? gpu::g_depthBuffer.size : color.size);
+    struct Result {uint32_t value{};bool ok{};};
+    auto result=std::make_shared<Result>();
+    const auto start=hitch::now();
+    worker::enqueue_work([=] {
+        hitch::emit(GCN_HITCH_READBACK,4,1,start,hitch::now());
+        const wgpu::BufferDescriptor desc{.label="GX synchronous point",
+            .usage=wgpu::BufferUsage::MapRead|wgpu::BufferUsage::CopyDst,.size=4};
+        auto buffer=gpu::g_device.CreateBuffer(&desc);
+        auto encoder=gpu::g_device.CreateCommandEncoder();
+        if(depth) {
+            auto words=encode_depth_points(encoder,view,{pos},msaa);
+            encoder.CopyBufferToBuffer(words,0,buffer,0,4);
+        } else {
+            const wgpu::TexelCopyTextureInfo src{.texture=texture,.origin={pos>>16,pos&65535u,0}};
+            const wgpu::TexelCopyBufferInfo dst{.buffer=buffer};
+            const wgpu::Extent3D extent{1,1,1};
+            encoder.CopyTextureToBuffer(&src,&dst,&extent);
+        }
+        const auto commands=encoder.Finish();
+        const auto submit=hitch::now();
+        gpu::g_queue.Submit(1,&commands);
+        const auto future=buffer.MapAsync(wgpu::MapMode::Read,0,4,wgpu::CallbackMode::WaitAnyOnly,
+            [=](wgpu::MapAsyncStatus status,wgpu::StringView) {
+                hitch::emit(GCN_HITCH_READBACK,5,1,submit,hitch::now());
+                if(status!=wgpu::MapAsyncStatus::Success)return;
+                hitch::Span copy(GCN_HITCH_READBACK,6);
+                if(const auto* p=static_cast<const uint8_t*>(buffer.GetConstMappedRange(0,4))) {
+                    if(depth)std::memcpy(&result->value,p,4);
+                    else result->value=(uint32_t(p[3])<<24)|(uint32_t(p[bgra?2:0])<<16)|
+                                       (uint32_t(p[1])<<8)|p[bgra?0:2];
+                    result->ok=true;
+                }
+                buffer.Unmap();
+            });
+        gpu::g_instance.WaitAny(future,5000000000ull);
+    });
+    worker::synchronize();
+    if(!result->ok)throw std::runtime_error("EFB point mapping failed");
+    return result->value;
 }
 static std::vector<uint32_t> read_depth_words(uint32_t& width,uint32_t& height,bool native_words) {
     if (!aurora::gfx::segment_frame()) throw std::runtime_error("Depth EFB submission failed");
@@ -228,7 +339,7 @@ bool restore_efb(EfbCheckpoint image) {
 #endif
 
 void release_depth() {
-    pipelines={};storage={};readback={};capacity=0;
+    point_pipelines={};pipelines={};storage={};readback={};capacity=0;
 #if !GCNLLR_NATIVE_DRAW_SINK
     restore_pipeline={};
 #endif

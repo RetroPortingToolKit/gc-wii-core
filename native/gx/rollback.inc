@@ -57,7 +57,7 @@ int restore_rollback(const void* data) {
             retained_copies.swap(copies);texture_producers.swap(producers);
         }
         retail_texture_ids.clear();invalidate_memory_observations();
-        ++efb_generation;color_peek_generation=depth_peek_generation=0;
+        ++efb_generation;depth_batches.clear();
         // Tokens remain monotonic across branches. Older snapshots retain
         // their immutable token maps and can still be restored independently.
         return 1;
