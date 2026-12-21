@@ -95,7 +95,8 @@ struct PresentationFrame {
 static std::shared_ptr<PresentationFrame> pending_presentation;
 static float artwork_fraction{};
 void set_artwork_bounds(float fraction) {
-    artwork_fraction=fraction>0.f && fraction<1.f ? fraction : 0.f;
+    // Negative fractions fit a full-width source into the center.
+    artwork_fraction=fraction>-1.f && fraction<1.f ? fraction : 0.f;
 }
 struct DisplayBand;
 struct EncodedImage {
@@ -483,6 +484,16 @@ fn host_color(position: vec2<u32>) -> vec3<i32> {
     // widescreen target) and its whole-number scaled rows.
     let extent=vec2<u32>(parameters.columns.w,parameters.geometry.y*parameters.geometry.z);
     let uv=(vec2f(pos)+0.5)/vec2f(extent);
+    if (fraction<0.0) {
+        let x=(uv.x-0.5)/(-fraction)+0.5;
+        var rgb=vec3f(0.0);
+        if (x>=0.0 && x<1.0) {
+            let column=min(u32(x*f32(extent.x)),extent.x-1u);
+            rgb=vec3f(host_color(vec2u(column,pos.y)))/255.0;
+        }
+        textureStore(dst,vec2i(id.xy),vec4f(rgb,1.0));
+        return;
+    }
     let edge=(1.0-fraction)*0.5;
     if (fraction>0.0 && (uv.x<edge || uv.x>1.0-edge)) {
         // A soft backdrop sampled inside the original artwork. Vary the

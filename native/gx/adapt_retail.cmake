@@ -42,6 +42,15 @@ if(GCNLLR_RENDER_PIPELINE STREQUAL "retail")
   string(REPLACE "return (reg & 0x001FFFFFu) << 5;"
     "return (reg & (GC_WII_GX_WII ? 0x00FFFFFFu : 0x001FFFFFu)) << 5;"
     _gx_memory_source "${_gx_memory_source}")
+  # Aurora's GXGetTexBufferSize loops over a count. The BP maximum LOD
+  # is inclusive, including a mip sampler clamped to the base level.
+  string(FIND "${_gx_memory_source}" "mips ? max_lod_for_buffer_size(obj) : 0" _gx_mips_at)
+  if(_gx_mips_at EQUAL -1)
+    message(FATAL_ERROR "Pinned texture level calculation differs")
+  endif()
+  string(REPLACE "mips ? max_lod_for_buffer_size(obj) : 0"
+    "mips ? 1u + max_lod_for_buffer_size(obj) : 0"
+    _gx_memory_source "${_gx_memory_source}")
   set(_gx_memory_path "${CMAKE_BINARY_DIR}/gcnllr-services/adapted/recomp.cpp")
   file(CONFIGURE OUTPUT "${_gx_memory_path}" CONTENT "${_gx_memory_source}" @ONLY)
   get_target_property(_gx_memory_sources aurora_gx SOURCES)
