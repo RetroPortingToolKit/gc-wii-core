@@ -14,6 +14,22 @@ typedef struct {
     int (*set_aspect)(uint32_t numerator,uint32_t denominator);
 } GcWiiNativeDisplayApi;
 typedef const GcWiiNativeDisplayApi* (*GcWiiNativeDisplayGetApi)(uint32_t);
+
+/* Independent optional extension for queued, typed scanouts. All calls are
+ * made on the graphics owner. A target of zero preserves native presentation.
+ * native_ns is the console clock at publication, never a host deadline. */
+#define GC_WII_NATIVE_INTERPOLATION_ABI 1u
+typedef struct {
+    uint64_t scanouts,shown,generated;
+    uint32_t target_hz;
+} GcWiiNativeInterpolationStats;
+typedef struct {
+    uint32_t abi;
+    int (*set_target)(uint32_t hz);
+    void (*set_time)(uint64_t native_ns);
+    void (*stats)(GcWiiNativeInterpolationStats*);
+} GcWiiNativeInterpolationApi;
+typedef const GcWiiNativeInterpolationApi* (*GcWiiNativeInterpolationGetApi)(uint32_t);
 #ifdef __cplusplus
 }
 #endif

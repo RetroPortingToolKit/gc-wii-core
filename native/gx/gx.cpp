@@ -1842,6 +1842,24 @@ extern "C" GCNLLR_EXPORT void gcnllr_native_gx_set_hitch_sink(GcnHitchEmit emit,
 extern "C" GCNLLR_EXPORT const GcWiiNativeSessionApi* gc_wii_native_session_get_api(uint32_t abi) {
     return abi==GC_WII_NATIVE_SESSION_ABI?&session_api:nullptr;
 }
+#if GCNLLR_NATIVE_TYPED_OUTPUT && GCNLLR_QUEUED_PRESENT
+extern "C" uint64_t gc_wii_generated_frames();
+namespace {
+int select_interpolation(uint32_t hz) {
+    return initialized && !failed.load() && SDL_IsMainThread() &&
+        gcnllr::gpu_bridge::set_typed_interpolation(hz);
+}
+void interpolation_stats(GcWiiNativeInterpolationStats* out) {
+    if(out)*out={gcnllr::gpu_bridge::submitted_scanouts(),aurora_get_shown_frames(),
+        gc_wii_generated_frames(),gcnllr::gpu_bridge::typed_interpolation_target()};
+}
+const GcWiiNativeInterpolationApi interpolation_api={GC_WII_NATIVE_INTERPOLATION_ABI,
+    select_interpolation,gcnllr::gpu_bridge::set_scanout_timing,interpolation_stats};
+}
+extern "C" GCNLLR_EXPORT const GcWiiNativeInterpolationApi* gc_wii_native_interpolation_get_api(uint32_t abi) {
+    return abi==GC_WII_NATIVE_INTERPOLATION_ABI?&interpolation_api:nullptr;
+}
+#endif
 extern "C" GCNLLR_EXPORT const GcWiiNativeDisplayApi* gc_wii_native_display_get_api(uint32_t abi) {
     return abi==GC_WII_NATIVE_DISPLAY_ABI?&display_api:nullptr;
 }

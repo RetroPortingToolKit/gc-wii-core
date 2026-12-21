@@ -1227,6 +1227,11 @@ gcnllr_trace_boundary(_gcnllr_common "  log_present(kind, present.gameFrame, pre
   "  hitch::mark(hitch::Lane::render, hitch::Event::present_selected, present.gameFrame, present.step);\n  log_present(kind, present.gameFrame, present.step, present.due);")
 gcnllr_trace_boundary(_gcnllr_common "  auto encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);\n  const auto start = PresentClock::now();\n  present.callback(encoder);"
   "  hitch::mark(hitch::Lane::render, hitch::Event::encoder_begin, present.gameFrame);\n  auto encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);\n  hitch::mark(hitch::Lane::render, hitch::Event::callback_begin, present.gameFrame);\n  const auto start = PresentClock::now();\n  present.callback(encoder);\n  hitch::mark(hitch::Lane::render, hitch::Event::callback_end, present.gameFrame);")
+# Account only for generated presentations that ran the platform callback.
+# Dropped phases return before this point. Keep the counter in Aurora's TU.
+string(PREPEND _gcnllr_common "#include <atomic>\n#include <cstdint>\nstatic std::atomic<std::uint64_t> machineGenerated{};\nextern \"C\" std::uint64_t gc_wii_generated_frames() { return machineGenerated.load(std::memory_order_relaxed); }\n")
+gcnllr_trace_boundary(_gcnllr_common "  present.callback(encoder);"
+  "  present.callback(encoder);\n  if (present.machineScanout && present.step >= 0) machineGenerated.fetch_add(1, std::memory_order_relaxed);")
 gcnllr_trace_boundary(_gcnllr_common "  const uint64_t present = g_shownFrames.fetch_add(1, std::memory_order_relaxed) + 1;"
   "  const uint64_t present = g_shownFrames.fetch_add(1, std::memory_order_relaxed) + 1;\n  hitch::mark(hitch::Lane::render, hitch::Event::present_complete, present);")
 foreach(_gcnllr_present_message IN ITEMS present present-took encode-took display-timing)

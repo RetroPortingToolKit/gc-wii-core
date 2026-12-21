@@ -197,6 +197,14 @@ static std::vector<DisplayBand> display_bands;
 static bool recorded_copies{};
 static uint64_t recorded_encodes{},observation_submissions{},publication_joins{};
 static uint64_t scanout_frames{},scanout_joins{};
+static uint32_t typed_target{};
+bool set_typed_interpolation(uint32_t hz) {
+    if(hz && (hz<31 || hz>360))return false;
+    typed_target=hz;
+    return true;
+}
+uint32_t typed_interpolation_target(){return typed_target;}
+uint64_t submitted_scanouts(){return scanout_frames;}
 #if GCNLLR_DIRECT_DISPLAY_COPY
 static uint64_t direct_display_bands{}, direct_display_batches{};
 #endif
@@ -599,7 +607,7 @@ void initialize() {
     prepare_texture_view_pipeline();
 #endif
     recorded_copies=false;recorded_encodes=observation_submissions=publication_joins=0;
-    scanout_frames=scanout_joins=0;
+    scanout_frames=scanout_joins=0;typed_target=0;
 #if GCNLLR_DIRECT_DISPLAY_COPY
     direct_display_bands=direct_display_batches=0;
 #endif
@@ -1348,6 +1356,7 @@ static std::shared_ptr<gpu::TextureWithSampler> local_scanout_target(const wgpu:
 static bool queue_scanout_packet(
         std::function<void(wgpu::CommandEncoder&,const gpu::TextureWithSampler&,wgpu::Origin3D)> encode,
         uint32_t color_scale=0) {
+#if !GCNLLR_NATIVE_TYPED_OUTPUT
     static const uint32_t interpolationTarget = [] {
         const char* setting = std::getenv("GCNLLR_FRAME_INTERPOLATION");
         if (!setting) return 0u;
@@ -1358,6 +1367,7 @@ static bool queue_scanout_packet(
         return parsed.ec==std::errc{} && parsed.ptr==end && target>=31 &&
             target<=360 ? target : 0u;
     }();
+#endif
     // Keep the exact texture generation with its render packet, even if the
     // caller changes geometry before the render worker reaches this frame.
     const auto target=queued_scanout;++scanout_frames;
@@ -1398,13 +1408,23 @@ static bool queue_scanout_packet(
     });
 #if GCNLLR_NATIVE_TYPED_OUTPUT
     const auto aspect=display_aspect::snapshot();
-    worker::enqueue_work([display,aspect] {
-        display_aspect::active=aspect;gpu::set_present_source_override(display.get());
-    });
-    aurora_end_frame();
-    worker::enqueue_work([display,aspect] {
-        gpu::set_present_source_override(nullptr);display_aspect::publish(aspect);display_aspect::active={};
-    });
+    if(typed_target) {
+        // Interpolate the completed high-resolution view, never the guest
+        // copy or a later frame's mutable EFB. The worker holds this packet
+        // through submit and carries its aspect into every deferred phase.
+        gfx::machine_present_next_scanout(std::move(display),typed_target,
+            aspect.numerator,aspect.denominator,scanout_native_ns,0);
+        aurora_end_frame();
+        worker::enqueue_work([aspect] {display_aspect::publish(aspect);});
+    } else {
+        worker::enqueue_work([display,aspect] {
+            display_aspect::active=aspect;gpu::set_present_source_override(display.get());
+        });
+        aurora_end_frame();
+        worker::enqueue_work([display,aspect] {
+            gpu::set_present_source_override(nullptr);display_aspect::publish(aspect);display_aspect::active={};
+        });
+    }
 
 #else
     const bool adapted_view = display != target;
