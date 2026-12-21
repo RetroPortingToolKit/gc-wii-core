@@ -2,13 +2,19 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <vector>
 
-namespace wgpu { class Buffer; }
+namespace wgpu { class Buffer; class CommandEncoder; }
 namespace aurora::gfx {
 struct TextureRef;
 struct AsyncReadbackResult;
 using AsyncReadback = std::shared_ptr<AsyncReadbackResult>;
+AsyncReadback make_point_ticket();
+void stage_point_result(AsyncReadback ticket,wgpu::Buffer source,uint64_t bytes);
+void submit_point_results();
+void encode_point_read(std::function<void(wgpu::CommandEncoder&)> encode);
+
 
 // Enqueue immutable sources in render-worker order. These functions neither
 // publish guest memory nor signal a guest completion. The caller retains the

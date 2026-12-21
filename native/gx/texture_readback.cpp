@@ -146,7 +146,6 @@ std::vector<uint8_t> read_matching_textures_rgba8(const std::vector<TextureHandl
 }
 }
 
-#if GCNLLR_ASYNC_COPIES
 #include "async_readback.hpp"
 #include <atomic>
 #include <mutex>
@@ -396,6 +395,26 @@ private:
 };
 AsyncPool& async_pool() {static thread_local AsyncPool pool;return pool;}
 }
+// Keep frame operations separate from immediate transfers. The worker
+// can only start mapping these after the real command buffer is submitted.
+namespace {
+thread_local std::vector<AsyncTransfer> frame_reads;
+thread_local AsyncPool point_pool;
+}
+AsyncReadback make_point_ticket() {return std::make_shared<AsyncReadbackResult>();}
+void stage_point_result(AsyncReadback ticket,wgpu::Buffer source,uint64_t bytes) {
+    AsyncTransfer request;request.result=std::move(ticket);request.source=std::move(source);
+    request.bytes=bytes;request.raw=true;frame_reads.push_back(std::move(request));
+}
+void submit_point_results() {
+    if(frame_reads.empty())return;
+    for(auto& request:frame_reads)point_pool.stage(std::move(request));
+    frame_reads.clear();
+    // Finish these small maps on the worker after releasing the frame.
+    // Relying on a future draw to poll strands results on an idle worker.
+    // The guest continues with the last completed set in the meantime.
+    point_pool.poll(true);
+}
 AsyncReadback queue_texture_readback(const TextureHandle& texture) {
     auto result=std::make_shared<AsyncReadbackResult>();
     if(!texture || render_worker::is_worker_thread() || !texture->size.width || !texture->size.height ||
@@ -460,4 +479,3 @@ std::vector<uint8_t> take_async_readback(const AsyncReadback& ticket) {
     ticket->consumed=true;return std::move(ticket->bytes);
 }
 }
-#endif

@@ -88,6 +88,14 @@ static void machine_raster() {
         if(machine_ui_scale_y!=1.f)
             projection[1][i]=machine_ui_scale_y*projection[1][i]+(1.f-machine_ui_scale_y)*machine_ui_anchor_y*projection[3][i];
     }
+    // GX applies the viewport scale before saturating the resulting Z.
+    // A negative near endpoint pulls decals forward. WebGPU only accepts
+    // endpoints in [0,1], so fold that extra range into GX clip Z ([-w,0])
+    // before Aurora converts to the host convention. Keep constant Z overrides.
+    if(!depth && viewport[5]>0.f && viewport[5]<=16777216.f && viewport[2]>viewport[5]) {
+        const float scale=viewport[2]/viewport[5];
+        for(float& component:projection[2])component*=scale;
+    }
     std::memcpy(&g_gxState.proj,projection,sizeof(projection));
     const int left=std::clamp(int((bp[0x20]>>12)&2047)-origin.x,0,640);
     const int top=std::clamp(int(bp[0x20]&2047)-origin.y,0,480);

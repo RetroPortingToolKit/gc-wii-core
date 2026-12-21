@@ -1290,6 +1290,32 @@ gcnllr_draw_packet_replace(_gcnllr_common "static std::optional<size_t> acquire_
   "static std::optional<size_t> acquire_mapped_staging_buffer() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_STAGING);")
 gcnllr_draw_packet_replace(_gcnllr_common "bool segment_frame() {"
   "bool segment_frame() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_SEGMENT_SUBMIT);")
+# Insert a point read on the real encoder only. Replays for interpolation
+# must not enqueue additional guest results.
+string(PREPEND _gcnllr_common "#include \"${CMAKE_CURRENT_LIST_DIR}/async_readback.hpp\"\n")
+gcnllr_draw_packet_replace(_gcnllr_common "bool segment_frame() {" [=[
+void encode_point_read(std::function<void(wgpu::CommandEncoder&)> encode) {
+  if (g_currentRenderPass == UINT32_MAX || g_inOffscreen)
+    throw std::runtime_error("Point read outside EFB recording");
+  auto& frame = current_frame_packet();
+  current_render_passes()[g_currentRenderPass].observable = true;
+  enqueue_pass(frame, g_recordingFrameSlot, g_currentRenderPass);
+  render_worker::enqueue_work([slot = g_recordingFrameSlot, encode = std::move(encode)] {
+    encode(g_framePackets[slot].encoder);
+  });
+  auto& pass = current_render_passes().emplace_back();
+  ++g_currentRenderPass;
+  pass.label = pass_label("EFB");
+  set_efb_targets(pass);
+  pass.clearColor = pass.clearDepth = false;
+  pass.colorLoadOp = pass.depthLoadOp = wgpu::LoadOp::Load;
+  push_command(CommandType::SetViewport, Command::Data{.setViewport = g_cachedViewport});
+  push_command(CommandType::SetScissor, Command::Data{.setScissor = g_cachedScissor});
+}
+bool segment_frame() {]=])
+# Publish point samples on the worker after submission and slot release.
+gcnllr_draw_packet_replace(_gcnllr_common "    map_staging_buffer(stagingSlot, true);"
+  "    map_staging_buffer(stagingSlot, true);\n    submit_point_results();")
 file(CONFIGURE OUTPUT "${_gcnllr_common_path}" CONTENT "${_gcnllr_common}" @ONLY)
 get_target_property(_gcnllr_gx_sources aurora_gx SOURCES)
 list(REMOVE_ITEM _gcnllr_gx_sources lib/gfx/common.cpp)

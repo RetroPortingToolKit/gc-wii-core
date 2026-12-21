@@ -2,13 +2,11 @@
 #pragma once
 
 namespace gcnllr { void draw_mouse_settings(); }
+#include "async_readback.hpp"
 #include <cstdint>
 #include <memory>
 #include <vector>
 #include <gcnllr/native_presentation.h>
-#if GCNLLR_ASYNC_COPIES
-#include "async_readback.hpp"
-#endif
 namespace gxruntime::gxcore { struct EfbCopyCommand; }
 namespace aurora::gfx { struct TextureRef; namespace gxcore {struct OwnedTexture;} }
 struct GXTlutObj_;
@@ -59,6 +57,8 @@ bool present_display_copy(const EncodedImageHandle&,uint32_t width,uint32_t heig
 struct DisplaySpan {EncodedImageHandle image;uint32_t source,destination,size;std::vector<uint8_t> cpu;};
 bool present_display_spans(const std::vector<DisplaySpan>&,uint32_t width,uint32_t height);
 std::vector<uint8_t> read_efb(uint32_t& width,uint32_t& height);
+uint32_t read_point(bool depth,uint32_t xy);
+aurora::gfx::AsyncReadback queue_depth_points(std::vector<uint32_t> points);
 std::vector<uint32_t> read_depth(uint32_t& width,uint32_t& height);
 #if !GCNLLR_NATIVE_DRAW_SINK
 struct EfbCheckpoint {
