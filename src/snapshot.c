@@ -370,7 +370,7 @@ static void write_ai(SnapBuf* b, const GcnAi* ai_in) {
  * error_code, enable_dtk, THE deferred-completion pair cmd_pending/
  * pending_intr (di.h:231-234 — the literal "queued disc command" state a
  * capture between the DICR write and the next gcn_di_tick would otherwise
- * lose), irq_level, disc_size, disc_present. Excluded: disc_file (FILE* —
+ * lose), irq_level, disc_size, disc_present. Excluded: source (host callbacks —
  * di.h:246, the confirmed hazard; restore must re-fopen the same path, never
  * byte-copy the handle), irq/irq_user (host callback). The mounted disc
  * PATH itself is not tracked anywhere in GcnDi (di.c owns only the open
@@ -380,7 +380,7 @@ static void write_ai(SnapBuf* b, const GcnAi* ai_in) {
  * time, matching how it's supplied at boot). */
 static void write_di(SnapBuf* b, const GcnDi* di_in) {
     GcnDi zero;
-    if (!di_in) { memset(&zero, 0, sizeof zero); zero.disc_file = NULL; }
+    if (!di_in) { memset(&zero, 0, sizeof zero); }
     const GcnDi* di = di_in ? di_in : &zero;
     sb_u32(b, di->disr);
     sb_u32(b, di->dicvr);
@@ -922,7 +922,7 @@ static void read_ai(SnapCur* c, GcnAi* ai) {
 /* Parses the DI section fully; applies everything EXCEPT disc_size/
  * disc_present to `di` (those two must reflect whatever disc boot.c's
  * normal GCN_DISC construction actually just mounted via a real fopen —
- * hazard #3: disc_file is never touched here, so its paired disc_size/
+ * hazard #3: source is never touched here, so its paired disc_size/
  * disc_present bookkeeping must come from that real re-mount, not the
  * blob). `out_disc_size` (may be NULL) always receives the CAPTURED value,
  * for the identity-gate check in gcn_snapshot_load. */
@@ -967,7 +967,7 @@ static void read_di(SnapCur* c, GcnDi* di, u64* out_disc_size) {
     di->read_buffer_start_time = read_buffer_start_time;
     di->read_buffer_end_time = read_buffer_end_time;
     di->irq_level = (int)irq_level;
-    /* disc_file/disc_size/disc_present: never touched — see doc comment. */
+    /* source/disc_size/disc_present: never touched — see doc comment. */
 }
 
 static void read_gx_regs(SnapCur* c, GcnCp* cp, GcnPe* pe) {
