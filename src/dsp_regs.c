@@ -5,7 +5,7 @@
  * e13ab348f13cd67879f6db6e9d7185410f8f62c6.
  */
 #include "dsp/dsp.h"
-#include "memory/memory.h"
+#include "memory/reservation.h"
 #include "cpu/native_code.h"
 
 #include <string.h>
@@ -92,14 +92,14 @@ bool gcn_dsp_aram_transfer(GcnDsp* dsp, CPUState* cpu, u8* aram, u32 aram_size) 
         if (aux > aram_size || bytes > aram_size - aux)
             return false;
         if (count & 0x80000000u) {
-            if (cpu->reserve_valid && bytes) {
-                u32 reservation = gcn_reservation_key(cpu->reserve_addr) & ~31u;
-                if (main < reservation + 32u && reservation < (u64)main + bytes)
-                    cpu->reserve_valid = false;
-            }
+            gcn_reservation_written(cpu,main,bytes);
             gcn_native_code_content_dirty(main, bytes);
             memmove(memory, aram + aux, bytes);
         } else {
+            if(aram==cpu->mem2) {
+                gcn_reservation_written(cpu,0x10000000u+aux,bytes);
+                gcn_native_code_content_dirty(0x10000000u+aux,bytes);
+            }
             memmove(aram + aux, memory, bytes);
         }
     }

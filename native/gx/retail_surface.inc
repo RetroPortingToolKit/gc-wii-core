@@ -252,7 +252,14 @@ static bool machine_surface(u32 address,const u8* data,u32 size) {
 #if GCNLLR_PERSISTENT_GEOMETRY
     uint32_t physical{};
     uint64_t epoch{};
+#if GCNLLR_EXACT_GEOMETRY
+    // Display-list resolution has already prepared this precise range.
+    // Compare every command byte and layout even on repeated same-frame use.
+    constexpr bool tracked=false;
+    (void)physical;
+#else
     const bool tracked=gcnllr_aurora_geometry_epoch(data,size,&physical,&epoch);
+#endif
     bool hit=false;
     if(same_layout && tracked && surface.observed && !surface.demoted && surface.source_epoch==epoch) {
         hit=true;

@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+typedef enum GcnNativeResumeEvent {
+    GCN_RESUME_THREAD_SAVE,
+    GCN_RESUME_RFI_INTERRUPT,
+    GCN_RESUME_SELF_SAVED,
+    GCN_RESUME_SELF_INTERRUPT,
+    GCN_RESUME_AFTER_FIBER_SWITCH,
+    GCN_RESUME_FOREIGN_INTERRUPT,
+    GCN_RESUME_EVENT_COUNT
+} GcnNativeResumeEvent;

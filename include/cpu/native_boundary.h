@@ -15,12 +15,22 @@ typedef struct {
 bool gcn_native_boundary_bind(GcnNativeBoundary*);
 bool gcn_pi_native_boundary(GcnNativeBoundary*);
 const bool* ppc_native_decrementer_pending(void);
+/* One checked dispatch on the current machine thread. A successful RFI
+ * ends its block. Unbind before any transfer to another execution stack. */
+void gcn_native_watch_rfi(CPUState* cpu,u32* site);
+
+/* Hosts with their own control and watchpoint boundary can bind the
+ * interrupt latches alone. Never substitute those for debug admission. */
+static inline bool gcn_native_irq_quiet(const GcnNativeBoundary* b,const CPUState* cpu) {
+    return b->bound && !cpu->exception && !cpu->halted &&
+        (!(cpu->msr&0x8000u) || (!*b->decrementer_pending &&
+         (__atomic_load_n(b->pi_cause,__ATOMIC_ACQUIRE)&*b->pi_mask)==0));
+}
 
 static inline bool gcn_native_boundary_quiet(const GcnNativeBoundary* b,const CPUState* cpu) {
     if (!b->bound || cpu->exception || cpu->halted || *b->cosim) return false;
     if (*b->checkpoint_armed &&
         (!*b->checkpoint_field || *b->checkpoint_gpr || *b->checkpoint_lr)) return false;
-    return !(cpu->msr&0x8000u) || (!*b->decrementer_pending &&
-        (__atomic_load_n(b->pi_cause,__ATOMIC_ACQUIRE)&*b->pi_mask)==0);
+    return gcn_native_irq_quiet(b,cpu);
 }
 #endif

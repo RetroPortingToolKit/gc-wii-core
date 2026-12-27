@@ -38,12 +38,20 @@ struct RefusalScope {
     RefusalScope(const RefusalScope&)=delete;
     RefusalScope& operator=(const RefusalScope&)=delete;
 };
+// Disjoint producer acquisition intervals. Nested GPU progress in a
+// staging acquisition is already included in that acquisition.
+inline std::atomic<uint64_t> frameSlotNs{}, stagingSlotNs{}, generatedLayers{};
 struct Span {
     uint32_t cause,detail;uint64_t key,begin,present;
     explicit Span(uint32_t c,uint32_t d=0,uint64_t k=0,uint64_t p=0)
         :cause(c),detail(d),key(k),begin(now()),present(p){}
     // Every span reaches the sink: the ring keeps always-on per-cause totals
     // and applies its own event threshold (gcn_hitch_record).
-    ~Span(){emit(cause,detail,key,begin,now(),present);}
+    std::atomic<uint64_t>* elapsed=nullptr;
+    ~Span(){
+        const auto end=now();
+        if(elapsed)elapsed->fetch_add(end-begin,std::memory_order_relaxed);
+        emit(cause,detail,key,begin,end,present);
+    }
 };
 }

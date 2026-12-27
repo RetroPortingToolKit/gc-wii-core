@@ -231,18 +231,21 @@ if(_gcnllr_readback_offset EQUAL -1)
   message(FATAL_ERROR "Pinned Aurora framebuffer readback differs")
 endif()
 string(REPLACE "${_gcnllr_readback_after}" [=[
-static void read_after_submit(const wgpu::Texture& texture, std::atomic_bool& requested) noexcept {
+uint32_t scanout_layer(const webgpu::TextureWithSampler&) noexcept;
+static void read_after_submit(const wgpu::Texture& texture, std::atomic_bool& requested, uint32_t layer = 0) noexcept {
   if (!requested.load(std::memory_order_acquire)) {]=] _gcnllr_readback "${_gcnllr_readback}")
 string(REPLACE "    const auto& src = webgpu::present_source();\n    if (!src.texture) {"
   "    if (!texture) {" _gcnllr_readback "${_gcnllr_readback}")
 string(REPLACE "src.format" "texture.GetFormat()" _gcnllr_readback "${_gcnllr_readback}")
 string(REPLACE "src.size.width" "texture.GetWidth()" _gcnllr_readback "${_gcnllr_readback}")
 string(REPLACE "src.size.height" "texture.GetHeight()" _gcnllr_readback "${_gcnllr_readback}")
-string(REPLACE ".texture = src.texture," ".texture = texture," _gcnllr_readback "${_gcnllr_readback}")
+string(REPLACE ".texture = src.texture," ".texture = texture, .origin = {0, 0, layer}," _gcnllr_readback "${_gcnllr_readback}")
 string(REPLACE "g_requested.store(false," "requested.store(false," _gcnllr_readback "${_gcnllr_readback}")
 string(REPLACE "bool take(const std::uint8_t** rgba," [=[
 void after_submit() noexcept {
-  read_after_submit(webgpu::present_source().texture, g_requested);
+  if (!g_requested.load(std::memory_order_acquire)) return;
+  const auto& source = webgpu::present_source();
+  read_after_submit(source.texture, g_requested, scanout_layer(source));
 }
 
 bool request_surface() noexcept {
@@ -729,6 +732,16 @@ endforeach()
 string(REPLACE "${_gcnllr_owned_allocation}"
   "auto it = g_efbCopyCache.find(key);\n  if (g_capturingOwnedTexture || it == g_efbCopyCache.end() || !it->second) {"
   _gcnllr_draw "${_gcnllr_draw}")
+# Keep the pinned format selection, including opaque RGB views. Only the
+# serial typed owner can recycle the storage of retired copy generations.
+if(GCNLLR_NATIVE_TYPED_OUTPUT AND GCNLLR_RENDER_PIPELINE STREQUAL "retail")
+  gcnllr_draw_packet_replace(_gcnllr_draw
+    "gfx::new_conv_texture(dstWidth, dstHeight, fmt,"
+    "gcnllr::gpu_bridge::copy_target(g_capturingOwnedTexture, true, dstWidth, dstHeight, fmt,")
+  gcnllr_draw_packet_replace(_gcnllr_draw
+    "gfx::new_render_texture(dstWidth, dstHeight, viewFmt,"
+    "gcnllr::gpu_bridge::copy_target(g_capturingOwnedTexture, false, dstWidth, dstHeight, viewFmt,")
+endif()
 # Complete replacement need not download the previous destination. The
 # machine's row ownership manager handles partial overlap/eviction at publish.
 string(REPLACE "${_gcnllr_owned_epoch}"
@@ -1288,11 +1301,26 @@ string(PREPEND _gcnllr_common "#include <stdexcept>\n")
 include("${CMAKE_CURRENT_LIST_DIR}/adapt_resident_frame.cmake")
 string(PREPEND _gcnllr_common "#include \"${CMAKE_CURRENT_LIST_DIR}/hitch_sink.hpp\"\n")
 gcnllr_draw_packet_replace(_gcnllr_common "static size_t acquire_frame_slot() {"
-  "static size_t acquire_frame_slot() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_FRAME_SLOT);")
+  "static size_t acquire_frame_slot() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_FRAME_SLOT); hitch_span.elapsed=&gcnllr::hitch::frameSlotNs;")
+# A frame slot becomes free on EndFrame, not on a WebGPU mapping callback.
+# Use the worker's release notification. Keep mapped-staging waits below
+# pumping GPU progress, and keep the existing measured overload response.
+gcnllr_draw_packet_replace(_gcnllr_common [=[  while (true) {
+    if (const auto slot = g_frameSlots.try_acquire()) {]=]
+  [=[  {
+      const auto slot = g_frameSlots.acquire();]=])
+gcnllr_draw_packet_replace(_gcnllr_common [=[        frame_interp::note_overload("the game waited for the render worker");
+      return *slot;
+    }
+    wait_for_gpu_progress(std::chrono::microseconds{100});
+  }]=]
+  [=[        frame_interp::note_overload("the game waited for the render worker");
+      return slot;
+  }]=])
 gcnllr_draw_packet_replace(_gcnllr_common "static bool wait_for_staging_buffer(size_t slot) {"
   "static bool wait_for_staging_buffer(size_t slot) {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_STAGING);")
 gcnllr_draw_packet_replace(_gcnllr_common "static std::optional<size_t> acquire_mapped_staging_buffer() {"
-  "static std::optional<size_t> acquire_mapped_staging_buffer() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_STAGING);")
+  "static std::optional<size_t> acquire_mapped_staging_buffer() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_STAGING); hitch_span.elapsed=&gcnllr::hitch::stagingSlotNs;")
 gcnllr_draw_packet_replace(_gcnllr_common "bool segment_frame() {"
   "bool segment_frame() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_SEGMENT_SUBMIT);")
 # Insert a point read on the real encoder only. Replays for interpolation

@@ -75,7 +75,7 @@ bool gcn_domains_credit(GcnDeviceDomains* d,uint64_t now) {
         if(!service(d,i,now))return false;
     return refresh(d);
 }
-bool gcn_domains_observe(GcnDeviceDomains* d,uint32_t mask,uint64_t now) {
+static bool observe_access(GcnDeviceDomains* d,uint32_t mask,uint64_t now,bool writing) {
     if(d && d->active && now!=d->now)return fail(d);
     if(!target(d,now) || !refresh(d))return false;
     if(mask&~d->enabled)return fail(d);
@@ -85,7 +85,19 @@ bool gcn_domains_observe(GcnDeviceDomains* d,uint32_t mask,uint64_t now) {
         if(now!=d->cursor[i] || d->due[i]<=now)
             if(!service(d,i,now))return false;
     }
+    if(writing) {
+        /* No consumer can observe the pre-write successor through the
+         * public API. Even a zero-delta store can change a deadline. */
+        d->dirty|=mask;
+        return true;
+    }
     return refresh(d);
+}
+bool gcn_domains_observe(GcnDeviceDomains* d,uint32_t mask,uint64_t now) {
+    return observe_access(d,mask,now,false);
+}
+bool gcn_domains_begin_write(GcnDeviceDomains* d,uint32_t mask,uint64_t now) {
+    return observe_access(d,mask,now,true);
 }
 uint64_t gcn_domains_deadline(GcnDeviceDomains* d,uint64_t now) {
     if(!target(d,now) || !refresh(d))return 1;

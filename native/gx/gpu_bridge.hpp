@@ -46,6 +46,11 @@ std::vector<CopiedImage> take_display_copies();
 std::vector<EncodedImageHandle> retain_display_copies();
 // Submit any lazily recorded generations before CPU observation/PE completion.
 // Segmented providers already submitted them; no live provider switch exists.
+// The serial display owner retains storage until the last generation
+// reference retires. Do not pool with independent readers or writers.
+inline constexpr bool ordered_display_storage =
+    GCNLLR_BATCHED_SUBMISSION && GCNLLR_QUEUED_PRESENT && !GCNLLR_GX_FIFO_WORKER &&
+    !GCNLLR_GX_COOPERATIVE_VI && !GCNLLR_ASYNC_COPIES && !GCNLLR_GPU_FRAME_PACKETS;
 void note_recorded_copy();
 void submit_copies();
 void validate_submission();
@@ -92,9 +97,11 @@ bool present(const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride)
 bool peek_scanout(uint16_t x,uint16_t y,uint32_t* value);
 void finish();
 void release();
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
 std::shared_ptr<aurora::gfx::TextureRef> reinterpret_texture(const aurora::gfx::gxcore::OwnedTexture&,
                                                            uint32_t format,uint32_t width,uint32_t height);
+#endif
+#if GCNLLR_GPU_OWNED_TEXTURES
 std::shared_ptr<aurora::gfx::TextureRef> colorize_ci8(const std::shared_ptr<aurora::gfx::TextureRef>&,
                                                     const GXTlutObj_&);
 #endif

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "gpu_bridge.hpp"
+#include <atomic>
 // Defined in the adapted Aurora device source; set only by
 // gcnllr_native_gx_request_rollback before the renderer starts.
 extern "C" bool gcnllr_gx_rollback_copies;
@@ -9,9 +10,11 @@ extern "C" bool gcnllr_gx_rollback_copies;
 #include "webgpu/gpu_prof.hpp"
 #include "present_trace.hpp"
 #include "hitch_sink.hpp"
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
 #include "owned_texture.hpp"
 #include "texture_encode.hpp"
+#endif
+#if GCNLLR_GPU_OWNED_TEXTURES
 #include "gfx/tex_palette_conv.hpp"
 #include "gfx/texture_convert.hpp"
 #endif
@@ -42,6 +45,7 @@ extern "C" bool gcnllr_gx_rollback_copies;
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -82,6 +86,43 @@ unsigned efb_scale(const char* setting) {
         throw std::runtime_error("EFB scale must be a positive integer within the GPU texture size limit");
     return scale;
 }
+// Retain immutable storage, never a guest generation or its metadata.
+// The only accessor of the pool is the recording owner. As with the
+// display-surface provider, acquire only after all generation, recording,
+// scanout and readback references have been released. Each overwrite is a
+// complete encode in the same ordered worker stream as the prior readers.
+// No CPU updates to device contents and no async transfer can race reuse.
+template<class T>
+struct DisplayStorage {
+    struct Entry {uint32_t width,height; std::shared_ptr<T> storage;};
+    std::array<Entry,8> entries{};
+    uint64_t hits{};
+    template<class Allocate>
+    std::shared_ptr<T> acquire(uint32_t width,uint32_t height,Allocate allocate) {
+        if constexpr (ordered_display_storage) {
+            Entry* free=nullptr;
+            for(auto& entry:entries) {
+                if(!entry.storage) {if(!free)free=&entry; continue;}
+                if(entry.storage.use_count()!=1)continue;
+                if(entry.width==width && entry.height==height) {
+                    ++hits;
+                    return entry.storage;
+                }
+                // Drop spare storage of another geometry, e.g. after resize.
+                entry={};
+                if(!free)free=&entry;
+            }
+            // Avoid caching oversized optional resolutions indefinitely.
+            if(free && uint64_t(width)*height<=2048u*1024u) {
+                *free={width,height,allocate()};
+                return free->storage;
+            }
+        }
+        return allocate();
+    }
+};
+static DisplayStorage<gpu::TextureWithSampler> display_rasters;
+static DisplayStorage<wgpu::Buffer> display_buffers;
 struct PresentationFrame {
     uint32_t source{},width{},height{},stock_width{};
     std::vector<uint8_t> rgba;
@@ -102,6 +143,7 @@ struct DisplayBand;
 struct EncodedImage {
     uint32_t width{},height{};
     wgpu::Buffer buffer;
+    std::shared_ptr<wgpu::Buffer> storage;
     std::shared_ptr<const PresentationFrame> presentation;
 #if GCNLLR_GPU_OWNED_DISPLAY
     std::unique_ptr<const DisplayBand> color;
@@ -210,7 +252,16 @@ static uint64_t direct_display_bands{}, direct_display_batches{};
 #endif
 static std::mutex submission_mutex;
 static std::exception_ptr submission_error;
+// The mutex protects only the exception object. Actual command retirement
+// stays with worker::synchronize and the existing per-resource fences.
+static std::atomic<bool> submission_failed{};
+static void record_submission_error() {
+    std::lock_guard lock(submission_mutex);
+    if(!submission_error)submission_error=std::current_exception();
+    submission_failed.store(true,std::memory_order_release);
+}
 void validate_submission() {
+    if(!submission_failed.load(std::memory_order_acquire))return;
     std::lock_guard lock(submission_mutex);
     if(submission_error)std::rethrow_exception(submission_error);
 }
@@ -573,9 +624,10 @@ static constexpr char scanout_decode_shader[]=R"(
 static HANDLE main_schedule{},render_schedule{};
 #endif
 
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
 #include "texture_copy_view.inc"
-
+#endif
+#if GCNLLR_GPU_OWNED_TEXTURES
 gfx::TextureHandle colorize_ci8(const gfx::TextureHandle& source, const GXTlutObj_& tlut) {
     // CI8 addresses at most 256 entries. The software decoder emits
     // transparent black for indices outside a short TLUT.
@@ -602,7 +654,7 @@ gfx::TextureHandle colorize_ci8(const gfx::TextureHandle& source, const GXTlutOb
 void initialize() {
     rollback_captured=false;
     idle_dimming=false;
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
     texture_view_count=0;
     prepare_texture_view_pipeline();
 #endif
@@ -611,7 +663,11 @@ void initialize() {
 #if GCNLLR_DIRECT_DISPLAY_COPY
     direct_display_bands=direct_display_batches=0;
 #endif
-    {std::lock_guard lock(submission_mutex);submission_error={};}
+    {
+        std::lock_guard lock(submission_mutex);
+        submission_error={};
+        submission_failed.store(false,std::memory_order_release);
+    }
     const auto encode_source=std::string(display_sampling_shader)+display_encode_shader;
     wgpu::ShaderSourceWGSL source{};source.code=encode_source.c_str();
     const wgpu::ShaderModuleDescriptor module_descriptor{.nextInChain=&source,.label="GameCube exact YUY2 encode"};
@@ -882,15 +938,18 @@ void record_display_copy(const gxruntime::gxcore::EfbCopyCommand& copy,const Dis
         if(!frame)frame=std::make_shared<PresentationFrame>();
         frame->source=copy.dest_address&0x1fffffffu;
         frame->raster_width=copy.width*scale;frame->raster_height=copy.height*scale;
-        frame->raster=new_raster_display(frame->raster_width,frame->raster_height);
-        auto enhanced=band;enhanced.width=frame->raster_width;enhanced.height=frame->raster_height;
+        frame->raster=display_rasters.acquire(frame->raster_width,frame->raster_height,
+            [&]{return new_raster_display(frame->raster_width,frame->raster_height);});
+        // Do not retain the preceding generation through this callback.
+        auto enhanced=band;enhanced.presentation.reset();enhanced.encoded.reset();
+        enhanced.width=frame->raster_width;enhanced.height=frame->raster_height;
         enhanced.raster_view=raster_resolved.view;
         enhanced.filter_step=scale;enhanced.first_row=copy.src_y*scale;enhanced.origin_x=copy.src_x*scale;
         enhanced.minimum_y=capture_y*scale;enhanced.maximum_y=(capture_y+capture_height)*scale-1;
         const auto buffer=frame->raster;
         gfx::machine_encode_after_resolve([enhanced,buffer](wgpu::CommandEncoder& encoder) {
             try {encode_raster_display(encoder,enhanced,*buffer);}
-            catch(...) {std::lock_guard lock(submission_mutex);if(!submission_error)submission_error=std::current_exception();}
+            catch(...) {record_submission_error();}
         });
     }
     band.presentation=std::move(frame);
@@ -997,14 +1056,18 @@ void record_display_copy(const gxruntime::gxcore::EfbCopyCommand& copy,const Dis
     const uint64_t bytes=uint64_t(image->width)*image->height*2;
     const wgpu::BufferDescriptor descriptor{.label="Immutable GameCube XFB generation",
         .usage=wgpu::BufferUsage::Storage|wgpu::BufferUsage::CopySrc,.size=bytes};
-    image->buffer=gpu::g_device.CreateBuffer(&descriptor);
+    if constexpr (ordered_display_storage) {
+        image->storage=display_buffers.acquire(image->width,image->height,
+            [&]{return std::make_shared<wgpu::Buffer>(gpu::g_device.CreateBuffer(&descriptor));});
+        image->buffer=*image->storage;
+    } else image->buffer=gpu::g_device.CreateBuffer(&descriptor);
     band.encoded=image;
     gfx::machine_encode_after_resolve([band,image,bytes](wgpu::CommandEncoder& encoder) {
       try {
         auto pass=encoder.BeginComputePass();pass.SetPipeline(display_encoder);
         encode_display_band(pass,band,band.texture->texture.CreateView(),image->buffer,0);
         pass.End();
-      }catch(...) {std::lock_guard lock(submission_mutex);if(!submission_error)submission_error=std::current_exception();}
+      }catch(...) {record_submission_error();}
     });
     recorded_copies=true;++recorded_encodes;
 #else
@@ -1402,8 +1465,7 @@ static bool queue_scanout_packet(
                 encoder.CopyTextureToTexture(&from,&to,&display->size);
             }
         }catch(...) {
-            std::lock_guard lock(submission_mutex);
-            if(!submission_error)submission_error=std::current_exception();
+            record_submission_error();
         }
     });
 #if GCNLLR_NATIVE_TYPED_OUTPUT
@@ -1447,9 +1509,10 @@ static bool queue_scanout_packet(
     return ready;
 }
 static bool queue_scanout(const wgpu::Buffer& buffer,uint32_t width,uint32_t height,
-        std::vector<DisplaySpan> spans={},std::vector<uint8_t> cpu={}) {
-    return queue_scanout_packet([buffer,width,height,dimmed=idle_dimming,spans=std::move(spans),cpu=std::move(cpu)]
+        std::vector<DisplaySpan> spans={},std::vector<uint8_t> cpu={},EncodedImageHandle retained={}) {
+    return queue_scanout_packet([buffer,width,height,dimmed=idle_dimming,spans=std::move(spans),cpu=std::move(cpu),retained=std::move(retained)]
             (wgpu::CommandEncoder& encoder,const gpu::TextureWithSampler& target,wgpu::Origin3D) {
+        (void)retained; // A single-buffer scanout also owns its generation.
         // One worker orders uploads and submitted draws that share this input.
         if(!cpu.empty())gpu::g_queue.WriteBuffer(buffer,0,cpu.data(),cpu.size());
         for(const auto& span:spans)if(span.image)
@@ -1716,6 +1779,10 @@ bool present_display_copy(const EncodedImageHandle& image,uint32_t width,uint32_
 #endif
     frame_presentation=image->presentation;
     prepare_scanout(width,height);
+#if GCNLLR_QUEUED_PRESENT
+    if constexpr (ordered_display_storage)
+        return queue_scanout(image->buffer,width,height,{},{},image);
+#endif
     return show_encoded_buffer(image->buffer,width,height);
 }
 bool present_display_spans(const std::vector<DisplaySpan>& spans,uint32_t width,uint32_t height) {
@@ -1815,7 +1882,7 @@ void release() {
     worker::enqueue_work([] {
         gpu::set_present_source_override(nullptr);display_aspect::publish({});display_aspect::active={};
     });
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
     std::fprintf(stderr,"[native-gpu-texture-views] reinterpreted=%llu\n",(unsigned long long)texture_view_count);
     texture_view_pipeline={};
 #endif
@@ -1833,6 +1900,8 @@ void release() {
     std::fprintf(stderr,"[native-gx-submission] batched=%u encodes=%llu observation_submissions=%llu publication_joins=%llu\n",
         unsigned(GCNLLR_BATCHED_SUBMISSION),(unsigned long long)recorded_encodes,
         (unsigned long long)observation_submissions,(unsigned long long)publication_joins);
+    std::fprintf(stderr,"[native-display-storage] rasters_reused=%llu buffers_reused=%llu\n",
+        (unsigned long long)display_rasters.hits,(unsigned long long)display_buffers.hits);
     worker::synchronize();release_depth();
     gfx::machine_raster_targets({},{},{},1);raster_color={};raster_resolved={};raster_depth={};raster_scale=1;
     pending_presentation.reset();frame_presentation.reset();cpu_presentations.clear();presentation_shown=false;
@@ -1851,6 +1920,10 @@ void release() {
     display_encoded={};display_encoded_capacity=0;display_encoder={};raster_display_encoder={};scanout_levels={};idle_dimming=false;
     scanout_input={};scanout_input_capacity=0;scanout_decoder={};
     display_bands.clear();pending_displays=0;
+    display_rasters={};display_buffers={};
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
+    release_copy_storage();
+#endif
 #if GCNLLR_GPU_OWNED_DISPLAY
     scanout_color={};display_surfaces.clear();
 #endif

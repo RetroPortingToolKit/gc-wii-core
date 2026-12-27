@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 extern "C" uint32_t gcnllr_aurora_retail_process(const uint8_t*,uint32_t);
+extern "C" uint32_t gcnllr_aurora_retail_process_split(const uint8_t*,uint32_t,uint32_t*);
 extern "C" void gcnllr_aurora_retail_finish();
 extern "C" uint32_t gcnllr_aurora_retail_required(const uint8_t*,uint32_t);
 namespace gcnllr {
@@ -22,7 +23,7 @@ public:
 #endif
         return true;
     }
-    bool flush() {
+    bool flush([[maybe_unused]] bool appended=false) {
 #if GCNLLR_GX_ONE_COPY
         auto input=borrowed_;
         borrowed_={};
@@ -53,7 +54,18 @@ public:
         return true;
 #else
         if(pending_.empty())return true;
-        const uint32_t used=gcnllr_aurora_retail_process(pending_.data(),uint32_t(pending_.size()));
+        // An incomplete command is already owned here. The parser reported
+        // the exact next header/command extent using live CP vertex layout.
+        // Until that extent no following command or display list can execute.
+        // Explicit drains, restores and complete boundaries always re-enter
+        // the parser; no pointers into the guest ring are retained.
+        if(appended && pending_.size()<required_) {
+            ++partial_appends_;
+            return true;
+        }
+        required_=0;
+        const uint32_t used=gcnllr_aurora_retail_process_split(
+            pending_.data(),uint32_t(pending_.size()),&required_);
         gcnllr_aurora_retail_finish();
         if(used>pending_.size())throw std::runtime_error("Retail decoder consumed beyond its input");
         pending_.erase(pending_.begin(),pending_.begin()+used);return true;
@@ -71,18 +83,25 @@ public:
         pending_.swap(pending);
 #if GCNLLR_GX_ONE_COPY
         borrowed_={};
+#else
+        required_=0;
 #endif
     }
     const char* last_error()const{return nullptr;}
 #if GCNLLR_GX_ONE_COPY
     uint64_t borrowed_bytes()const{return borrowed_bytes_;}
     uint64_t copied_bytes()const{return copied_bytes_;}
+#else
+    uint64_t partial_appends()const{return partial_appends_;}
 #endif
 private:
     std::vector<uint8_t> pending_;
 #if GCNLLR_GX_ONE_COPY
     std::span<const uint8_t> borrowed_;
     uint64_t borrowed_bytes_{},copied_bytes_{};
+#else
+    uint32_t required_{};
+    uint64_t partial_appends_{};
 #endif
 };
 }

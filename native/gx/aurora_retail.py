@@ -46,15 +46,6 @@ def compose(text,root,packet_draw_state=False,draw_packet_header=None):
     end=text.index('\n// Helper to extract bit fields',start)
     body=text[start:end].rstrip()
     if not body.endswith('}'):raise ValueError('Unknown command-loop boundary')
-    native=body.replace('void process(const u8* data, u32 size, bool bigEndian)',
-        'extern "C" u32 gcnllr_aurora_retail_process(const u8* data, u32 size)',1)
-    native=once(native,'  u32 pos = 0;','  constexpr bool bigEndian=true;\n  u32 pos = 0;')
-    native=once(native,'  while (pos < size) {',r'''  while (pos < size) {
-    const u32 framed=gcnllr::retail_command_size(data+pos,size-pos,[](u8 fmt) {
-      return g_gxState.lastVtxFmt==fmt?g_gxState.lastVtxSize:calculate_last_vtx_size(static_cast<GXVtxFmt>(fmt));
-    });
-    if(!framed)break;''')
-    native=native[:-1]+'  return pos;\n}\n'
     # Hooks see the masked register value, including repeated PE notifications.
     old='    if (g_gxState.bpRegCache[regId] == value && regId != 0x52)\n      return;\n    g_gxState.bpRegCache[regId] = value;'
     new='''    const bool handled=gcnllr_aurora_retail_bp(regId,value&0xffffffu);
@@ -113,7 +104,7 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
     text=once(text,signature,arrays+r'''static void machine_prepare_arrays(const std::array<u32,GX_VA_MAX_ATTR>& sizes,
                                    size_t vertices,size_t indices) {
   static std::array<uint64_t,GX_VA_MAX_ATTR> versions{};
-#if GCNLLR_PERSISTENT_GEOMETRY
+#if GCNLLR_PERSISTENT_GEOMETRY && !GCNLLR_EXACT_GEOMETRY
   static std::array<bool,GX_VA_MAX_ATTR> epoch_versions{};
 #endif
   size_t needed=0, all=0;
@@ -125,7 +116,11 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
     const u32 bytes=sizes[a];
 #endif
     if (!bytes) continue;
-#if GCNLLR_PERSISTENT_GEOMETRY
+#if GCNLLR_EXACT_GEOMETRY
+    const auto version=gcnllr_aurora_retail_array(array.data,bytes,a);
+    const auto persistent=machine_exact_binding(array.data,bytes,version);
+    constexpr bool representation_changed=false;
+#elif GCNLLR_PERSISTENT_GEOMETRY
     const auto persistent=machine_array_binding(array.data,bytes);
     const bool epoch_version=persistent.version!=0;
     const auto version=epoch_version ? persistent.version : gcnllr_aurora_retail_array(array.data,bytes,a);
@@ -269,13 +264,16 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
     adapted_end=text.index('\n// Helper to extract bit fields',start)
     adapted=text[start:adapted_end].rstrip()
     native=adapted.replace('void process(const u8* data, u32 size, bool bigEndian)',
-        'extern "C" u32 gcnllr_aurora_retail_process(const u8* data, u32 size)',1)
+        'extern "C" u32 gcnllr_aurora_retail_process_split(const u8* data, u32 size, u32* pending)',1)
     native=once(native,'  u32 pos = 0;','  constexpr bool bigEndian=true;\n  u32 pos = 0;')
     native=once(native,'  while (pos < size) {',r'''  while (pos < size) {
-    const u32 framed=gcnllr::retail_command_size(data+pos,size-pos,[](u8 fmt) {
+    const u32 framed=gcnllr::retail_command_required(data+pos,size-pos,[](u8 fmt) {
       return g_gxState.lastVtxFmt==fmt?g_gxState.lastVtxSize:calculate_last_vtx_size(static_cast<GXVtxFmt>(fmt));
     });
-    if(!framed)break;''')
+    if(framed>size-pos) {
+      if(pending)*pending=framed;
+      break;
+    }''')
     native=native[:-1]+'  return pos;\n}\n'
     framing=r'''
 static u32 calculate_last_vtx_size(GXVtxFmt);
@@ -284,6 +282,11 @@ extern "C" u32 gcnllr_aurora_retail_required(const u8* data,u32 size) {
   return gcnllr::retail_command_required(data,size,[](u8 fmt) {
     return g_gxState.lastVtxFmt==fmt?g_gxState.lastVtxSize:calculate_last_vtx_size(static_cast<GXVtxFmt>(fmt));
   });
+}
+'''
+    native+=r'''
+extern "C" u32 gcnllr_aurora_retail_process(const u8* data,u32 size) {
+  return gcnllr_aurora_retail_process_split(data,size,nullptr);
 }
 '''
     text=text[:adapted_end]+framing+native+text[adapted_end:]

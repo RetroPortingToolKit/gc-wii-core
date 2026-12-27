@@ -28,6 +28,31 @@ static struct MachineGeometryStatistics {
     }
 } machine_geometry_stats;
 
+#if GCNLLR_EXACT_GEOMETRY
+// The identity high word is unique to one (physical address, byte count)
+// for the session. A changed source advances its low word before we look
+// up an immutable GPU range. Never promote on the first frame of a version.
+static MachineArrayBinding machine_exact_binding(const void* data,uint32_t bytes,uint64_t identity) {
+    if(!identity || !bytes)return {};
+    auto& entry=machine_arrays[uint32_t(identity>>32)];
+    const auto frame=gfx::current_frame_id();
+    if(entry.version!=identity || entry.bytes!=bytes) {
+        entry={.bytes=bytes,.version=identity,.first_frame=frame};
+        return {};
+    }
+    const auto generation=gfx::persistent_geometry_generation();
+    if(entry.arena==generation && entry.range.size==bytes) {
+        ++machine_geometry_stats.array_hits;
+        return {entry.range,identity};
+    }
+    if(!frame || frame==entry.first_frame)return {};
+    const auto range=gfx::retain_geometry(gfx::GeometryKind::arrays,static_cast<const uint8_t*>(data),bytes);
+    if(!range.size)return {};
+    entry.range=range;entry.arena=generation;
+    ++machine_geometry_stats.array_uploads;
+    return {range,identity};
+}
+#else
 static uint64_t geometry_checksum(const uint8_t* bytes,uint32_t size) {
     uint64_t checksum=14695981039346656037ull;
     for(uint32_t i=0;i<size;++i)checksum=(checksum^bytes[i])*1099511628211ull;
@@ -76,3 +101,4 @@ static MachineArrayBinding machine_array_binding(const void* data,uint32_t reque
     }
     return {{},entry.version};
 }
+#endif

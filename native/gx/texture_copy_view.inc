@@ -119,6 +119,119 @@ fn copy_byte(address:u32,subpixel:vec2<u32>) -> u32 {
 static wgpu::ComputePipeline texture_view_pipeline;
 static uint64_t texture_view_count;
 
+// A fresh generation is mandatory even if its GPU allocation can be reused.
+// All resolves and view dispatches overwrite the entire destination, and are
+// encoded on one ordered stream. A live machine token or delayed publication
+// owns the borrower. Already recorded draws and staged readbacks can retain
+// device views directly. Require a closed recording packet AFTER observing
+// expiry before reuse. Earlier draws (including a previously cached view)
+// then precede a later resolve or before-draw compute on the ordered queue.
+enum class CopyUsage { render,conversion,view };
+static constexpr bool pool_copies=ordered_display_storage && GCNLLR_NATIVE_TYPED_OUTPUT && GCNLLR_RETAIL_PIPELINE;
+static struct CopyStorage {
+    struct Slot {
+        CopyUsage usage{};
+        std::optional<gfx::TextureRef> storage;
+        std::weak_ptr<gfx::TextureRef> borrower;
+        uint64_t retired{};
+    };
+    std::array<Slot,12> slots{};
+    size_t next{};
+    uint64_t targets{},views{},layouts{};
+
+    template<class Allocate>
+    gfx::TextureHandle acquire(CopyUsage usage,uint32_t w,uint32_t h,uint32_t format,Allocate allocate) {
+        if constexpr (!pool_copies)return allocate();
+        const auto packet=gfx::current_frame_id();
+        // At most 24 MiB of four-byte texels across the twelve slots.
+        // Do not retain arbitrary high-resolution or wide-format allocations.
+        if(!packet || uint64_t(w)*h>512u*1024u)return allocate();
+        for(auto& slot:slots) {
+            if(!slot.storage || !slot.borrower.expired())continue;
+            if(!slot.retired)slot.retired=packet;
+            if(packet<=slot.retired || slot.usage!=usage)continue;
+            const auto& image=*slot.storage;
+            if(image.size.width!=w || image.size.height!=h || image.gxFormat!=format)continue;
+            if(usage==CopyUsage::render && image.format!=gpu::g_graphicsConfig.surfaceConfiguration.format)continue;
+            auto generation=std::make_shared<gfx::TextureRef>(image);
+            slot.borrower=generation;
+            slot.retired=0;
+            if(usage==CopyUsage::view)++views;else ++targets;
+            return generation;
+        }
+        auto generation=allocate();
+        // The original generation owns its own handles, so rotating a cache
+        // entry cannot invalidate work even if all slots are occupied.
+        if(!generation)return generation;
+        switch(generation->format) {
+        case wgpu::TextureFormat::R8Unorm:
+        case wgpu::TextureFormat::RG8Unorm:
+        case wgpu::TextureFormat::BGRA8Unorm:
+        case wgpu::TextureFormat::BGRA8UnormSrgb:
+        case wgpu::TextureFormat::RGBA8Unorm:
+        case wgpu::TextureFormat::RGBA8UnormSrgb:break;
+        default:return generation;
+        }
+        // An evicted entry is only a cache reference. Its still-live
+        // borrower owns the original device handles independently. Favor
+        // empty slots, then stale shapes, without evicting a matching
+        // generation quarantined until the next packet.
+        Slot* choice=nullptr;
+        for(size_t i=0;i<slots.size();++i) {
+            auto& slot=slots[(next+i)%slots.size()];
+            if(!slot.storage) {choice=&slot;break;}
+            if(slot.retired && (slot.usage!=usage || slot.storage->size.width!=w ||
+               slot.storage->size.height!=h || slot.storage->gxFormat!=format)) {
+                if(!choice || !choice->retired)choice=&slot;
+            } else if(!choice && !slot.retired)choice=&slot;
+        }
+        if(choice) {
+            *choice={usage,*generation,generation,0};
+            next=(size_t(choice-slots.data())+1u)%slots.size();
+        }
+        return generation;
+    }
+
+    // Immutable layout buffers avoid queue writes over earlier view reads.
+    using Words=std::array<uint32_t,16>;
+    struct Layout { Words words; wgpu::Buffer buffer; };
+    std::array<Layout,8> uniforms{};
+    size_t cursor{};
+    wgpu::Buffer layout(const Words& words) {
+        if constexpr (pool_copies) {
+            for(const auto& item:uniforms)if(item.buffer && item.words==words) {
+                ++layouts;
+                return item.buffer;
+            }
+        }
+        const wgpu::BufferDescriptor desc{.label="GX tiled texture view layout",
+            .usage=wgpu::BufferUsage::Uniform|wgpu::BufferUsage::CopyDst,.size=sizeof(words)};
+        auto buffer=gpu::g_device.CreateBuffer(&desc);
+        gpu::g_queue.WriteBuffer(buffer,0,words.data(),sizeof(words));
+        if constexpr (pool_copies)uniforms[cursor++%uniforms.size()]={words,buffer};
+        return buffer;
+    }
+} copy_storage;
+
+static void release_copy_storage() {
+    if constexpr (pool_copies)
+        std::fprintf(stderr,"[native-copy-storage] targets_reused=%llu views_reused=%llu layouts_reused=%llu\n",
+            (unsigned long long)copy_storage.targets,(unsigned long long)copy_storage.views,
+            (unsigned long long)copy_storage.layouts);
+    copy_storage={};
+}
+
+gfx::TextureHandle copy_target(bool owned,bool conversion,uint32_t width,uint32_t height,
+                               uint32_t format,const char* label) {
+    const auto allocate=[&] {
+        return conversion?gfx::new_conv_texture(width,height,format,label):
+            gfx::new_render_texture(width,height,format,label);
+    };
+    if(!owned)return allocate();
+    return copy_storage.acquire(conversion?CopyUsage::conversion:CopyUsage::render,
+                                width,height,format,allocate);
+}
+
 static void prepare_texture_view_pipeline() {
     wgpu::ShaderSourceWGSL wgsl{};
     wgsl.code=texture_view_shader;
@@ -163,24 +276,32 @@ gfx::TextureHandle reinterpret_texture(const gfx::gxcore::OwnedTexture& copy,
         .usage=wgpu::TextureUsage::StorageBinding|wgpu::TextureUsage::TextureBinding,
         .dimension=wgpu::TextureDimension::e2D,.size=size,.format=storage_format,
         .mipLevelCount=1,.sampleCount=1};
-    auto texture=gpu::g_device.CreateTexture(&storage);
-    auto view=texture.CreateView();
-    const wgpu::BufferDescriptor uniform{.label="GX tiled texture view layout",
-        .usage=wgpu::BufferUsage::Uniform|wgpu::BufferUsage::CopyDst,.size=sizeof(values)};
-    auto buffer=gpu::g_device.CreateBuffer(&uniform);
-    gpu::g_queue.WriteBuffer(buffer,0,values.data(),sizeof(values));
+    auto target=copy_storage.acquire(CopyUsage::view,size.width,size.height,format,[&] {
+        auto texture=gpu::g_device.CreateTexture(&storage);
+        auto view=texture.CreateView();
+        return std::make_shared<gfx::TextureRef>(std::move(texture),view,view,size,storage_format,1,format);
+    });
+    const auto buffer=copy_storage.layout(values);
     const std::array entries{wgpu::BindGroupEntry{.binding=0,.textureView=source->sampleTextureView},
-        wgpu::BindGroupEntry{.binding=1,.textureView=view},
+        wgpu::BindGroupEntry{.binding=1,.textureView=target->sampleTextureView},
         wgpu::BindGroupEntry{.binding=2,.buffer=buffer,.size=sizeof(values)}};
     const wgpu::BindGroupDescriptor group{.layout=texture_view_pipeline.GetBindGroupLayout(0),
         .entryCount=entries.size(),.entries=entries.data()};
     auto bind=gpu::g_device.CreateBindGroup(&group);
-    gfx::machine_encode_before_draw([pipeline=texture_view_pipeline,bind=std::move(bind),size](wgpu::CommandEncoder& encoder) {
+    auto dispatch=[pipeline=texture_view_pipeline,bind=std::move(bind),size](wgpu::CommandEncoder& encoder) {
         auto pass=encoder.BeginComputePass();
         pass.SetPipeline(pipeline);pass.SetBindGroup(0,bind);
         pass.DispatchWorkgroups((size.width+7u)/8u,(size.height+7u)/8u);
         pass.End();
-    });
+    };
+    if constexpr (pool_copies) {
+        // All view dispatches precede all draws in this pass. Retain the
+        // host generations too, preventing aliasing within a single pass.
+        gfx::machine_encode_before_draw([dispatch=std::move(dispatch),source,target](wgpu::CommandEncoder& encoder) {
+            (void)source;(void)target;
+            dispatch(encoder);
+        });
+    } else gfx::machine_encode_before_draw(std::move(dispatch));
     ++texture_view_count;
-    return std::make_shared<gfx::TextureRef>(std::move(texture),view,view,size,storage_format,1,format);
+    return target;
 }

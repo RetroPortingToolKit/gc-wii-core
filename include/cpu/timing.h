@@ -14,6 +14,8 @@
 
 void ppc_decrementer_reset(CPUState* cpu);
 void ppc_decrementer_tick(CPUState* cpu, u32 tb_ticks);
+/* Advance TB and DEC together using the same latch read by the interpreter. */
+u32 ppc_native_clock_advance(CPUState* cpu,u32 phase,u64 elapsed);
 void ppc_deliver_decrementer(CPUState* cpu);
 
 /* Runtime-owned observation seam. CPU helpers may bring TB/DEC to the

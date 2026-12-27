@@ -18,7 +18,7 @@
 #include "di/di.h"
 #include "gc_wii/di_read_timing.h"
 #include "debug/rings.h"
-#include "memory/memory.h"   /* gcn_mem_resolve — direct-into-guest-RAM disc reads */
+#include "memory/reservation.h"   /* gcn_mem_resolve — direct-into-guest-RAM disc reads */
 #include "cpu/native_code.h"
 
 #include <stdio.h>
@@ -289,6 +289,7 @@ static void di_commit_pending_read(GcnDi* di, CPUState* cpu) {
          * (shouldn't happen — disc_size IS the file's own on-open size) or a
          * host I/O error. Zero-fill rather than leave stale RAM, and say so. */
         memset(dst + got, 0, dvd_length - got);
+    gcn_reservation_written(cpu,dma_addr,dvd_length);
     gcn_native_code_invalidate(dma_addr, dvd_length);
 
     /* M5 SCOPE BOUNDARY (di.h GCN_DI_APPLOADER_OFFSET): a real disc read just

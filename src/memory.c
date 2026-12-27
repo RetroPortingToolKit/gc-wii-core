@@ -19,7 +19,7 @@
 #include "cpu/native_code.h"
 #include "cpu/timing.h"
 #include "debug/rings.h"   /* [gcn-watch] gcn_ring_watch_check */
-#include "memory/memory.h"
+#include "memory/reservation.h"
 #include "memory/write_epoch.h"
 #include "trace/trace.h"
 
@@ -78,14 +78,16 @@ bool cpu_init(CPUState* cpu) {
 bool cpu_alloc_mem2(CPUState* cpu, u32 size) {
     /* MEM2 only exists on Wii; the GameCube IPL never touches it. Kept for ABI
      * parity with recompiler cpu.c so generated Wii code would still link. */
-    free(cpu->mem2);
+    gcn_mem1_release(cpu->mem2);
     cpu->mem2 = NULL;
     cpu->mem2_size = 0;
 
     if (size == 0)
         return true;
 
-    cpu->mem2 = (u8*)calloc(1, size);
+    /* Use the same bank allocator so page-backed hosts can guard retained
+     * output in either Wii bank. Without page support this is zeroed heap. */
+    cpu->mem2 = gcn_mem1_alloc(size);
     if (!cpu->mem2) {
         fprintf(stderr, "gcn memory: failed to allocate %u bytes for MEM2\n", size);
         return false;
@@ -100,7 +102,7 @@ void cpu_free(CPUState* cpu) {
         cpu->ram = NULL;
     }
     if (cpu->mem2) {
-        free(cpu->mem2);
+        gcn_mem1_release(cpu->mem2);
         cpu->mem2 = NULL;
         cpu->mem2_size = 0;
     }
@@ -278,20 +280,6 @@ static const u8* rom_window_resolve(CPUState* cpu, u32 addr, u32* avail) {
 }
 
 /* ---------------------------------------------------------------------------
- * Reservation bookkeeping (lwarx/stwcx) — mirror of recompiler cpu.c
- * ------------------------------------------------------------------------- */
-
-/* Alias-folded reservation compare; see gcn_reservation_key() in
- * memory/memory.h for why the raw effective address is the wrong thing to
- * compare and which three MEM1 windows have to be folded together. */
-static void clear_matching_reservation(CPUState* cpu, u32 addr) {
-    if (!cpu->reserve_valid)
-        return;
-    if (gcn_reservation_hit(cpu->reserve_addr, addr))
-        cpu->reserve_valid = false;
-}
-
-/* ---------------------------------------------------------------------------
  * Bus primitives (the DolRecomp ABI the generated C calls)
  *
  * RAM-backed access -> big-endian read/write of the flat buffer.
@@ -362,7 +350,7 @@ void mem_write64_cia(CPUState* cpu, u32 addr, u64 value, u32 cia) {
         mmio_note(cpu, addr, (u32)value, 8, 1);
         return;
     }
-    clear_matching_reservation(cpu, addr);
+    gcn_reservation_written(cpu,addr,8);
     gcn_native_code_note_store(addr, 8);
     write_be64(host, value);
 }
@@ -394,7 +382,7 @@ void mem_write32_cia(CPUState* cpu, u32 addr, u32 value, u32 cia) {
         mmio_note(cpu, addr, value, 4, 1);
         return;
     }
-    clear_matching_reservation(cpu, addr);
+    gcn_reservation_written(cpu,addr,4);
     gcn_native_code_note_store(addr, 4);
     write_be32(host, value);
 }
@@ -426,7 +414,7 @@ void mem_write16_cia(CPUState* cpu, u32 addr, u16 value, u32 cia) {
         mmio_note(cpu, addr, value, 2, 1);
         return;
     }
-    clear_matching_reservation(cpu, addr);
+    gcn_reservation_written(cpu,addr,2);
     gcn_native_code_note_store(addr, 2);
     write_be16(host, value);
 }
@@ -458,7 +446,7 @@ void mem_write8_cia(CPUState* cpu, u32 addr, u8 value, u32 cia) {
         mmio_note(cpu, addr, value, 1, 1);
         return;
     }
-    clear_matching_reservation(cpu, addr);
+    gcn_reservation_written(cpu,addr,1);
     gcn_native_code_note_store(addr, 1);
     *host = value;
 }

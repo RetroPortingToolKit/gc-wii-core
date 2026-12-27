@@ -69,13 +69,23 @@ endif()
 target_compile_definitions(aurora_gx PRIVATE GCNLLR_RETAIL_VERTEX_PLAN=$<STREQUAL:${GCNLLR_VERTEX_PREPARATION},planned>)
 option(GCNLLR_NATIVE_PIPELINE "Consolidated owner memory and FIFO ingress provider" OFF)
 option(GCNLLR_COMPILED_SURFACES "Submit geometry-only display lists as prepared host surfaces" OFF)
-option(GCNLLR_PERSISTENT_GEOMETRY "Retain epoch-validated native vertex and index data on the GPU" OFF)
+option(GCNLLR_PERSISTENT_GEOMETRY "Retain verified native vertex and index data on the GPU" OFF)
+# The typed serial renderer resolves both RAM banks directly. It validates
+# every live byte range, so no cache or first-write provider is required.
+set(GCNLLR_EXACT_GEOMETRY OFF)
+if(GCNLLR_NATIVE_TYPED_OUTPUT AND GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND
+   NOT (GCNLLR_GPU_VISIBLE_CACHE OR GCNLLR_GPU_RESOURCE_EPOCHS))
+  set(GCNLLR_COMPILED_SURFACES ON)
+  set(GCNLLR_PERSISTENT_GEOMETRY ON)
+  set(GCNLLR_EXACT_GEOMETRY ON)
+endif()
 if(GCNLLR_PERSISTENT_GEOMETRY AND (NOT GCNLLR_COMPILED_SURFACES OR
-   NOT GCNLLR_RENDER_PIPELINE STREQUAL "retail" OR (NOT GCNLLR_GPU_VISIBLE_CACHE AND NOT GCNLLR_GPU_RESOURCE_EPOCHS)))
-  message(FATAL_ERROR "Persistent geometry requires compiled Aurora surfaces and observed memory epochs")
+   NOT GCNLLR_RENDER_PIPELINE STREQUAL "retail" OR (NOT GCNLLR_GPU_VISIBLE_CACHE AND NOT GCNLLR_GPU_RESOURCE_EPOCHS AND NOT GCNLLR_EXACT_GEOMETRY)))
+  message(FATAL_ERROR "Persistent geometry requires compiled Aurora surfaces and observed epochs or exact content")
 endif()
 option(GCNLLR_DIRECT_DISPLAY_COPY "Encode eager display copies directly from the resolved EFB" OFF)
 target_compile_definitions(aurora_gx PRIVATE GCNLLR_COMPILED_SURFACES=$<BOOL:${GCNLLR_COMPILED_SURFACES}>
+  GCNLLR_EXACT_GEOMETRY=$<BOOL:${GCNLLR_EXACT_GEOMETRY}>
   GCNLLR_PERSISTENT_GEOMETRY=$<BOOL:${GCNLLR_PERSISTENT_GEOMETRY}>)
 option(GCNLLR_NATIVE_DRAW_SINK "Unqualified experimental single-state draw sink" OFF)
 option(GCNLLR_ASYNC_COPIES "Batch GPU readbacks with ordered owner retirement" OFF)
@@ -221,6 +231,7 @@ endif()
 target_compile_definitions(gcnllr-native-gx PRIVATE GC_WII_GX_WII=$<BOOL:${GC_WII_GX_WII}>)
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_RETAIL_PIPELINE=$<STREQUAL:${GCNLLR_RENDER_PIPELINE},retail>)
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_NATIVE_PIPELINE=$<BOOL:${GCNLLR_NATIVE_PIPELINE}>
+  GCNLLR_EXACT_GEOMETRY=$<BOOL:${GCNLLR_EXACT_GEOMETRY}>
   GCNLLR_PERSISTENT_GEOMETRY=$<BOOL:${GCNLLR_PERSISTENT_GEOMETRY}>)
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_NATIVE_DRAW_SINK=$<BOOL:${GCNLLR_NATIVE_DRAW_SINK}>)
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_DIRECT_DISPLAY_COPY=$<BOOL:${GCNLLR_DIRECT_DISPLAY_COPY}>)

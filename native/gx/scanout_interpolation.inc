@@ -120,12 +120,16 @@ fn synthesize(@builtin(global_invocation_id) id: vec3u) {
     if (any(p >= dims)) { return; }
     let before = textureLoad(prior, p, 0);
     let after = textureLoad(next, p, 0);
-    let time = (f32(id.z + phases.y) + 1.0) / (f32(phases.x) + 1.0);
-    let nearest = select(before, after, time > 0.5);
+    // Scene decisions, tile votes and endpoint pixels belong to the
+    // source pair. Each output keeps its original normalized phase.
+    let count = phases.x - phases.y;
     let bounds = region(p, dims);
     let cell = ((p + vec2i(1)) * vec2i(phases.zw) - vec2i(1)) / dims;
     if (textureLoad(cut, cell, 0).r != 0.0) {
-        textureStore(output, p, i32(id.z), nearest);
+        for (var i = 0u; i < count; i++) {
+            let time = (f32(i + phases.y) + 1.0) / (f32(phases.x) + 1.0);
+            textureStore(output, p, i32(i), select(before, after, time > 0.5));
+        }
         return;
     }
     let center = vec2f(p) + 0.5;
@@ -148,39 +152,53 @@ fn synthesize(@builtin(global_invocation_id) id: vec3u) {
         }
     }
     if (votes < 2u) {
-        textureStore(output, p, i32(id.z), nearest);
+        for (var i = 0u; i < count; i++) {
+            let time = (f32(i + phases.y) + 1.0) / (f32(phases.x) + 1.0);
+            textureStore(output, p, i32(i), select(before, after, time > 0.5));
+        }
         return;
     }
     let lo = vec2f(bounds.xy) + 0.5;
     let hi = vec2f(bounds.zw) + 0.5;
     let uvScale = 1.0 / vec2f(dims);
-    let movedBefore = textureSampleLevel(prior, sampleFilter, clamp(center - 2.0 * time * m.xy, lo, hi) * uvScale, 0.0);
-    let movedAfter = textureSampleLevel(next, sampleFilter, clamp(center + 2.0 * (1.0 - time) * m.xy, lo, hi) * uvScale, 0.0);
-    let mismatch = abs(movedBefore.rgb - movedAfter.rgb);
-    // Disoccluded samples have no reliable counterpart. Hold one source
-    // instead of partially mixing unrelated fragments.
-    let matched = max(max(mismatch.r, mismatch.g), mismatch.b) < 0.12;
-    let changed = any(abs(before.rgb - after.rgb) > vec3f(0.018));
-    // Fractional motion can blend two unrelated surfaces even when the
-    // two filtered samples agree. Require support from a real texel in
-    // the closer frame, within the original ten-pixel search window.
-    let transport = mix(movedBefore, movedAfter, time);
-    let source = select(center - 2.0 * time * m.xy, center + 2.0 * (1.0 - time) * m.xy, time > 0.5);
-    let point = vec2i(clamp(source, lo, hi));
-    let reference = select(textureLoad(prior, point, 0), textureLoad(next, point, 0), time > 0.5);
-    let supported = all(abs(transport.rgb - reference.rgb) <= vec3f(0.118));
-    textureStore(output, p, i32(id.z), select(nearest, transport, matched && changed && supported));
+    for (var i = 0u; i < count; i++) {
+        let time = (f32(i + phases.y) + 1.0) / (f32(phases.x) + 1.0);
+        let nearest = select(before, after, time > 0.5);
+        let movedBefore = textureSampleLevel(prior, sampleFilter, clamp(center - 2.0 * time * m.xy, lo, hi) * uvScale, 0.0);
+        let movedAfter = textureSampleLevel(next, sampleFilter, clamp(center + 2.0 * (1.0 - time) * m.xy, lo, hi) * uvScale, 0.0);
+        let mismatch = abs(movedBefore.rgb - movedAfter.rgb);
+        // Disoccluded samples have no reliable counterpart. Hold one source
+        // instead of partially mixing unrelated fragments.
+        let matched = max(max(mismatch.r, mismatch.g), mismatch.b) < 0.12;
+        let changed = any(abs(before.rgb - after.rgb) > vec3f(0.018));
+        // Fractional motion can blend two unrelated surfaces even when the
+        // two filtered samples agree. Require support from a real texel in
+        // the closer frame, within the original ten-pixel search window.
+        let transport = mix(movedBefore, movedAfter, time);
+        let source = select(center - 2.0 * time * m.xy, center + 2.0 * (1.0 - time) * m.xy, time > 0.5);
+        let point = vec2i(clamp(source, lo, hi));
+        let reference = select(textureLoad(prior, point, 0), textureLoad(next, point, 0), time > 0.5);
+        let supported = all(abs(transport.rgb - reference.rgb) <= vec3f(0.118));
+        textureStore(output, p, i32(i), select(nearest, transport, matched && changed && supported));
+    }
 }
 )";
 
 struct ScanoutInterpolation {
   wgpu::ComputePipeline estimate, scene, synthesize;
   wgpu::Sampler linear;
-  wgpu::TextureView flow, cut, midpoint;
-  wgpu::Texture midpointTexture;
+  wgpu::TextureView flow, cut;
   wgpu::Buffer phaseUniform;
-  uint32_t width = 0, height = 0, layers = 0;
-  std::array<std::array<webgpu::TextureWithSampler, MaxGenerated+1>, 3> held;
+  uint32_t width = 0, height = 0;
+  struct Output {
+    wgpu::Texture texture;
+    wgpu::TextureView view;
+    uint32_t width = 0, height = 0, capacity = 0;
+    bool direct = false;
+  };
+  static constexpr unsigned SetCount = 3;
+  std::array<Output, SetCount> output;
+  std::array<std::array<webgpu::TextureWithSampler, MaxGenerated+1>, SetCount> held;
   unsigned heldSet = 0;
   bool hasPrevious = false;
   uint32_t targetFps = 0;
@@ -222,14 +240,42 @@ struct ScanoutInterpolation {
       flow = texture((width + MotionTile - 1) / MotionTile, (height + MotionTile - 1) / MotionTile,
                      1, wgpu::TextureFormat::RGBA16Float).CreateView();
       cut = texture(2, 2, 1, wgpu::TextureFormat::RGBA8Unorm).CreateView();
-      layers = 0;
     }
-    if (layers < count) {
-      layers = count;
-      midpointTexture = texture(width, height, layers, wgpu::TextureFormat::RGBA8Unorm);
+    // The caller has flushed references to this set, not to older sets.
+    // Their queued views and textures must live through the last callback.
+    auto& out = output[heldSet];
+    auto& targets = held[heldSet];
+    if (out.width != width || out.height != height || out.capacity < count) {
+      out = {};
+      out.width = width;
+      out.height = height;
+      out.capacity = count;
+      out.texture = texture(width, height, count, wgpu::TextureFormat::RGBA8Unorm);
       const wgpu::TextureViewDescriptor arrayView{.dimension = wgpu::TextureViewDimension::e2DArray,
-          .arrayLayerCount = layers};
-      midpoint = midpointTexture.CreateView(&arrayView);
+          .arrayLayerCount = count};
+      out.view = out.texture.CreateView(&arrayView);
+      out.direct = true;
+      for (uint32_t i = 0; i < MaxGenerated; ++i) {
+        auto& target = targets[i];
+        target = {};
+        if (i >= count) continue;
+        const wgpu::TextureViewDescriptor slice{.dimension = wgpu::TextureViewDimension::e2D,
+            .baseArrayLayer = i, .arrayLayerCount = 1};
+        target.texture = out.texture;
+        target.view = out.texture.CreateView(&slice);
+        target.size = {width, height, 1};
+        target.format = source.format;
+        target.sampler = source.sampler;
+        if (!target.view) out.direct = false;
+      }
+      if (!out.direct) {
+        // Preserve the original texture-copy route for a backend unable
+        // to supply per-layer sampled views of the storage texture.
+        for (uint32_t i = 0; i < count; ++i) {
+          targets[i] = {};
+          ensure_held_texture(targets[i], source);
+        }
+      }
     }
   }
 
@@ -263,23 +309,43 @@ struct ScanoutInterpolation {
     dispatch(scene, std::array{wgpu::BindGroupEntry{.binding = 3, .textureView = flow},
         wgpu::BindGroupEntry{.binding = 5, .textureView = cut},
         wgpu::BindGroupEntry{.binding = 8, .buffer = phaseUniform, .size = sizeof(uniform)}}, columns, rows, 1, "Scanout scene");
+    const auto& out = output[heldSet];
     dispatch(synthesize, std::array{wgpu::BindGroupEntry{.binding = 0, .textureView = prior.view},
         wgpu::BindGroupEntry{.binding = 1, .textureView = next.view},
         wgpu::BindGroupEntry{.binding = 3, .textureView = flow},
-        wgpu::BindGroupEntry{.binding = 4, .textureView = midpoint},
+        wgpu::BindGroupEntry{.binding = 4, .textureView = out.view},
         wgpu::BindGroupEntry{.binding = 6, .textureView = cut},
         wgpu::BindGroupEntry{.binding = 7, .sampler = linear},
         wgpu::BindGroupEntry{.binding = 8, .buffer = phaseUniform, .size = sizeof(uniform)}},
-        groupsX, groupsY, count, "Scanout synthesis");
+        groupsX, groupsY, 1, "Scanout synthesis");
+    if (out.direct) {
+      gcnllr::hitch::generatedLayers.fetch_add(count, std::memory_order_relaxed);
+      return;
+    }
     const wgpu::Extent3D extent{width, height, 1};
     for (uint32_t i = 0; i < count; ++i) {
-      const wgpu::TexelCopyTextureInfo src{.texture = midpointTexture, .origin = {0,0,i}};
+      const wgpu::TexelCopyTextureInfo src{.texture = out.texture, .origin = {0,0,i}};
       const wgpu::TexelCopyTextureInfo dst{.texture = targets[i].texture};
       encoder.CopyTextureToTexture(&src, &dst, &extent);
     }
   }
 } g_scanoutInterpolation;
 } // namespace
+
+namespace efb_readback {
+// A readback uses the texture, while the presenter samples its view.
+// Only the render owner calls this, with the exact source it selected.
+uint32_t scanout_layer(const webgpu::TextureWithSampler& source) noexcept {
+  const auto& state = g_scanoutInterpolation;
+  for (unsigned set = 0; set < state.held.size(); ++set) {
+    const auto& out = state.output[set];
+    if (!out.direct) continue;
+    for (uint32_t i = 0; i < out.capacity; ++i)
+      if (&source == &state.held[set][i]) return i;
+  }
+  return 0;
+}
+} // namespace efb_readback
 
 static void release_machine_interpolation() { g_scanoutInterpolation = {}; }
 
@@ -343,8 +409,11 @@ static bool present_interpolated_scanout(wgpu::CommandEncoder& encoder,
     const double rounding = nativeCadence ? 0.5 : 0.0;
     const auto phases = static_cast<uint32_t>(
         std::clamp(interpolation.generatedCredit + rounding, 0.0, static_cast<double>(MaxGenerated)));
-    if (canBlend && g_gameFramePeriodNs >= 11'000'000 && g_gameFramePeriodNs <= 39'500'000 &&
-        phases != 0) {
+    // A late simulation owner can deliver consecutive VI fields more
+    // slowly than their hardware period. Use the same source for admission
+    // and fractional phase credit. Host pauses still reset continuity.
+    const auto periodNs = nativeCadence ? int64_t(nativeInterval) : int64_t(g_gameFramePeriodNs);
+    if (canBlend && periodNs >= 11'000'000 && periodNs <= 39'500'000 && phases != 0) {
       totalPhases = phases;
       interpolation.generatedCredit -= totalPhases;
     }
@@ -396,8 +465,6 @@ static bool present_interpolated_scanout(wgpu::CommandEncoder& encoder,
 
   if (count) {
     interpolation.prepare(source, count);
-    for (uint32_t i = 0; i < count; ++i)
-      ensure_held_texture(held[i], source);
     interpolation.encode(encoder, previous, source, held, count, firstPhase, totalPhases);
   }
   webgpu::gpu_prof::frame_end(encoder);

@@ -25,7 +25,9 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/native_code.h"
+#include "cpu/native_boundary.h"
 #include "cpu/timing.h"
+#include "gc_wii/ppc_clock.h"
 #include "cpu/title_module.h"
 #include "cpu/overlay_module.h"
 #include "debug/rings.h"   /* gcn_ring_psq — [gx-fifoprov] psq value audit */
@@ -187,6 +189,14 @@ void ppc_decrementer_reset(CPUState* cpu) {
     ppc_idle_set_admission(NULL,NULL,NULL);
     if (cpu)
         cpu->spr[22] = 0xFFFFFFFFu;
+}
+
+u32 ppc_native_clock_advance(CPUState* cpu,u32 phase,u64 elapsed) {
+    const GcWiiPpcClockStep step=gc_wii_ppc_clock_step(cpu->timebase,cpu->spr[22],phase,elapsed);
+    cpu->timebase=step.timebase;
+    cpu->spr[22]=step.decrementer;
+    if(step.expired)s_decrementer_pending=true;
+    return step.phase;
 }
 
 void ppc_decrementer_tick(CPUState* cpu, u32 tb_ticks) {
@@ -489,6 +499,17 @@ void ppc_psq_store(CPUState* cpu, u8 frS, u32 ea, bool w, u8 gqr_index, bool ind
 
 /* --- rfi / cache operations / external control / tlbie --- */
 
+/* As with the CPU's native code observer, this registration belongs to
+ * the current single-CPU machine. Store only the site. Never invoke a
+ * callback or resume a fiber from inside the checked guest fault guard. */
+static CPUState* s_rfi_cpu;
+static u32* s_rfi_site;
+
+void gcn_native_watch_rfi(CPUState* cpu,u32* site) {
+    s_rfi_cpu=cpu;
+    s_rfi_site=site;
+}
+
 void ppc_rfi(CPUState* cpu, u32 cia) {
     if (cpu->msr & PPC_MSR_PR) {
         ppc_program_exception(cpu, PPC_PROGRAM_PRIV, cia);
@@ -497,6 +518,7 @@ void ppc_rfi(CPUState* cpu, u32 cia) {
     cpu->msr = (cpu->msr & ~PPC_MSR_RFI_MASK) | (cpu->srr1 & PPC_MSR_RFI_MASK);
     cpu->msr &= ~PPC_MSR_POW;
     cpu->pc = cpu->srr0 & ~3u;
+    if(s_rfi_cpu==cpu && s_rfi_site)*s_rfi_site=cia;
     /* Returning from the handler clears the pending-exception state so the
      * dispatch loop resumes normal execution at srr0. Without this the loop's
      * exception gate (or any consumer) would treat the handled exception as

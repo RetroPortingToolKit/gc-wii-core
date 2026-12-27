@@ -27,12 +27,16 @@ typedef struct GcnDeviceDomains {
     void* user;
 } GcnDeviceDomains;
 bool gcn_domains_init(GcnDeviceDomains*,uint64_t,GcnDomainAdvance,GcnDomainDeadline,void*);
-/* The legacy initializer selects the original four GameCube domains. Wii
- * explicitly enables TIME in addition to AUDIO/GPU/IO/VIDEO. */
+/* Both native machines use the four device domains and a separate CPU
+ * register clock. Providers that model TIME as a device can still opt in. */
 bool gcn_domains_init_mask(GcnDeviceDomains*,uint64_t,uint32_t,GcnDomainAdvance,GcnDomainDeadline,void*);
 void gcn_domains_changed(GcnDeviceDomains*,uint32_t);
 bool gcn_domains_credit(GcnDeviceDomains*,uint64_t);
 bool gcn_domains_observe(GcnDeviceDomains*,uint32_t,uint64_t);
+/* Begin an immediate register mutation. Service all selected domains at
+ * the original timestamp. Keep their deadlines dirty until the next
+ * domain query, which also covers reentrant observers of the mutation. */
+bool gcn_domains_begin_write(GcnDeviceDomains*,uint32_t,uint64_t);
 /* For a native register view that computes sub-event state from `now`.
  * Retire due events; do not force cursor advancement between those events.
  * Read side effects still belong to the device, and mutations invalidate due. */

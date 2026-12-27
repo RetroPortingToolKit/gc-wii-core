@@ -166,6 +166,35 @@ typedef struct {
 } GcnllrNativeGxApi;
 typedef const GcnllrNativeGxApi* (*GcnllrNativeGxGetApi)(uint32_t abi);
 
+/* An event and controller poll has the same service and publication barrier
+ * as status, but no demand for cache statistics or worker clocks. Separate
+ * opt-in entry point so existing providers and observers keep the full ABI. */
+#define GC_WII_NATIVE_POLL_ABI 1u
+typedef struct {
+    uint64_t display_copies;
+    uint32_t failed,quit;
+    GcnllrPad pad;
+    GcnllrNativeGxPointer pointer;
+} GcWiiNativePoll;
+typedef void (*GcWiiNativePollFn)(GcWiiNativePoll*);
+typedef GcWiiNativePollFn (*GcWiiNativeGetPoll)(uint32_t abi);
+/* Optional acquisition timings and directly encoded presentation phases. Query deltas on the recording thread. */
+typedef void (*GcWiiNativeOutputTotals)(uint64_t* frame,uint64_t* staging,uint64_t* layers);
+
+static inline void gc_wii_native_poll(const GcnllrNativeGxApi* api,
+                                      GcWiiNativePollFn poll,GcWiiNativePoll* out) {
+    if(poll) { poll(out);return; }
+#ifdef __cplusplus
+    GcnllrNativeGxStatus full{};
+#else
+    GcnllrNativeGxStatus full={0};
+#endif
+    api->status(&full);
+    out->display_copies=full.display_copies;
+    out->failed=full.failed;out->quit=full.quit;
+    out->pad=full.pad;out->pointer=full.pointer;
+}
+
 /* Optional checkpoints for the synchronous renderer. Call at a stopped
  * machine boundary after retiring published copies to guest memory. */
 #define GCNLLR_NATIVE_GX_CHECKPOINT_ABI 1u

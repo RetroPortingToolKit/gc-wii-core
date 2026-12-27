@@ -6,10 +6,11 @@
  * and burst.
  */
 #include "gp/gp.h"
+#include "gc_wii/fifo_reader.h"
 #ifndef GCNLLR_GPU_DEVICE_ONLY
 #include "gx/gx.h"         /* gcn_gx_pipeline_drain — fifo-reset join (G3) */
 #endif
-#include "memory/memory.h"
+#include "memory/reservation.h"
 #include "cpu/native_code.h"
 #include "cpu/fifo_submit.h"
 #include "debug/rings.h"
@@ -47,6 +48,14 @@ void gcn_gp_reset(void) {
         s_gp->count = 0;
 }
 
+static void gp_published(void* user,u32 at,const u8* bytes,bool stored) {
+    CPUState* cpu=user;
+    /* Device writes only dirty the miss-CRC identity. The guest must
+     * still execute icbi before executing gather-written bytes. */
+    if(stored)gcn_native_code_content_dirty(at&0x1fffffffu,GCN_GP_GATHER_SIZE);
+    gcn_ring_fifo(cpu ? cpu->pc : 0u,at,bytes);
+}
+
 /* Flush one full 32-byte block: copy to guest RAM at the PI write pointer,
  * record it, advance the PI write pointer (wrap END->BASE), then run the CP
  * gather-pipe-burst handler. */
@@ -63,11 +72,9 @@ static void gp_flush_burst(GcnGp* gp, CPUState* cpu) {
     u8* destination=cpu ? gcn_mem_resolve(cpu,phys,&available):NULL;
     if (destination && available>=GCN_GP_GATHER_SIZE) {
         gcn_ring_watch_check_span(phys, GCN_GP_GATHER_SIZE, 0x6A6A6A00u); /* [gcn-watch] */
-        memcpy(destination, gp->stage, GCN_GP_GATHER_SIZE);
-        /* Device write to RAM: dirty the miss-CRC identity only (the guest
-         * must icbi before executing gather-written bytes). */
-        gcn_native_code_content_dirty(phys, GCN_GP_GATHER_SIZE);
+        gcn_reservation_written(cpu,phys,GCN_GP_GATHER_SIZE);
     } else {
+        destination=NULL;
         static int warned = 0;
         if (!warned) {
             fprintf(stderr, "gcn gp: FIFO write pointer 0x%08X out of MEM1 range — "
@@ -76,19 +83,9 @@ static void gp_flush_burst(GcnGp* gp, CPUState* cpu) {
         }
     }
 
-    /* Always-on FIFO recorder ring (ROADMAP M2 packet inventory). */
-    gcn_ring_fifo(cpu ? cpu->pc : 0u, wptr, gp->stage);
-
-    /* Advance the PI write pointer: wrap to base when it equals end, else += 32
-     * (GPFifo.cpp:101-104). */
-    if (wptr == end)
-        wptr = base;
-    else
-        wptr += GCN_GP_GATHER_SIZE;
-    pi->reg[GCN_PI_FIFO_WPTR >> 2] = wptr;
-
-    /* CP side: status/interrupt eval + (when linked) mirror wptr + distance. */
-    gcn_cp_gather_pipe_bursted(gp->cp, wptr);
+    _Static_assert(GCN_CP_GATHER_PIPE_SIZE==GCN_GP_GATHER_SIZE,"CP/GP burst size");
+    gcn_cp_publish_gather(gp->cp,&pi->reg[GCN_PI_FIFO_WPTR>>2],wptr,&base,&end,
+                          destination,gp->stage,cpu,gp_published,NULL);
 }
 
 u32 gcn_gp_read(void* user, CPUState* cpu, u32 addr, u8 size) {

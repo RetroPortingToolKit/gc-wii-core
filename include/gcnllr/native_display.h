@@ -15,6 +15,10 @@ typedef struct {
 } GcWiiNativeDisplayApi;
 typedef const GcWiiNativeDisplayApi* (*GcWiiNativeDisplayGetApi)(uint32_t);
 
+/* Optional owner-thread gc_wii_native_gx_fit extension. Map the original
+ * scene into the central fraction of the clip volume. (1,1) resets it. */
+typedef int (*GcWiiNativeGxFit)(float horizontal,float vertical);
+
 /* Independent optional extension for queued, typed scanouts. All calls are
  * made on the graphics owner. A target of zero preserves native presentation.
  * native_ns is the console clock at publication, never a host deadline. */

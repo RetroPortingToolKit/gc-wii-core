@@ -41,6 +41,12 @@ void gcn_native_code_content_dirty(u32 address, u32 size);
  * This cache never authorizes native code or suppresses a required callback. */
 #define GCN_NATIVE_STORE_DIRTY 1u
 #define GCN_NATIVE_STORE_OBSERVED 2u
+/* This physical-page map is a write barrier only, for both banks. A
+ * provider adding a read observer here must change the complete mask
+ * and use the ordinary two-direction lookup in its generated bindings.
+ * The GX page-fault observer remains on actual accesses to the backing. */
+#define GCN_NATIVE_STORE_MAP_MASK (GCN_NATIVE_STORE_DIRTY | GCN_NATIVE_STORE_OBSERVED)
+#define GCN_NATIVE_STORE_MAP_READ_FLAGS 0u
 /* Indexed by physical page. The bounded gap between MEM1 and MEM2 remains
  * unused; MEM1 indices and generated MEM1 fast-store contracts are unchanged. */
 #define GCN_NATIVE_RAM_LIMIT (0x10000000u + WII_MEM2_SIZE)

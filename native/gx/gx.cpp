@@ -57,6 +57,7 @@ static uint32_t internal_scale=1;
 #include "gx/recomp.hpp"
 #include "gx/gx.hpp"
 extern "C" void gcnllr_aurora_retail_reset();
+extern "C" void gcnllr_aurora_retail_fit(float,float);
 extern "C" void gcnllr_aurora_retail_overlay(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,float);
 extern "C" void gcnllr_aurora_retail_overlay_split(float,float);
 extern "C" void gcnllr_aurora_retail_view_framing(float,float,float);
@@ -183,9 +184,9 @@ void flush_geometry() {
     sink->core.flush_frame();
 #endif
 }
-bool flush_commands() {
+bool flush_commands([[maybe_unused]] bool appended=false) {
 #if GCNLLR_RETAIL_PIPELINE
-    return frontend->flush();
+    return frontend->flush(appended);
 #else
     return frontend->flush(sink.get());
 #endif
@@ -443,8 +444,13 @@ void pump(bool force=false) {
     }
     auto& pad=state.pad;
     state.pointer={};
-    if (config.hidden) {pad={};pad.stick_x=pad.stick_y=pad.substick_x=pad.substick_y=128;return;}
     auto* window=aurora::window::get_sdl_window();
+    // A hidden Wii session may later show its window for interactive
+    // review. The Wii launcher owns its controllers but uses our pointer.
+    if (config.hidden) {
+        pad={};pad.stick_x=pad.stick_y=pad.substick_x=pad.substick_y=128;
+        if (!GC_WII_GX_WII || !window || (SDL_GetWindowFlags(window)&SDL_WINDOW_HIDDEN))return;
+    }
     if(window && SDL_GetMouseFocus()==window && SDL_GetKeyboardFocus()==window) {
         float x,y;const auto buttons=SDL_GetMouseState(&x,&y);
         const auto size=aurora::window::get_window_size();
@@ -455,6 +461,7 @@ void pump(bool force=false) {
             ((buttons&SDL_BUTTON_MMASK)?4u:0u),size.width,size.height,
             size.native_fb_width,size.native_fb_height,pointer_width,pointer_height);
     }
+    if (config.hidden)return;
     // Saved launcher profiles and the built-in direct-run mapping both go
     // through the shared input policy (gamecube_input.hpp).
     const bool* keys=SDL_GetKeyboardState(nullptr);
@@ -590,12 +597,14 @@ struct RetainedCopy {
     // which slices of) this generation become visible in guest memory.
     std::vector<uint8_t> staged_tile{};
     aurora::gfx::TextureTransfer transfer{};
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
     struct TextureView {
         uint32_t format,width,height;
         std::shared_ptr<aurora::gfx::TextureRef> texture;
     };
     std::vector<TextureView> views{};
+#endif
+#if GCNLLR_GPU_OWNED_TEXTURES
     struct PaletteKey {
         const void* data{};
         uint32_t object{}, version{};
@@ -680,7 +689,7 @@ std::shared_ptr<aurora::gfx::TextureRef> owned_texture(uint32_t address,uint32_t
     const auto& c=retained.copy;const auto& t=retained.texture;
     const bool dense=dense_texture_copy(retained,size,width,height);
     const bool scalar_alias=format==1u && t.format!=format && is_intensity8_copy(t.format);
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
     // Viewing a copy-typed scalar as I8 replaces the guest byte decoder.
     // Keep its logical texel spacing when the producer retained subpixels.
     const bool logical_scalar=scalar_alias && dense &&
@@ -698,7 +707,10 @@ std::shared_ptr<aurora::gfx::TextureRef> owned_texture(uint32_t address,uint32_t
         resident_texture_hits.fetch_add(1,std::memory_order_relaxed);
         return t.texture;
     }
-#if GCNLLR_GPU_OWNED_TEXTURES
+#if GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT
+    // Typed Wii output also retains immutable EFB generations. Use the
+    // same byte-addressed view as the queued display path. A later CPU
+    // observation still materializes the original copy, never this view.
     const bool padded_rgb565=gcnllr::rgb565_tile_view(t.format,t.width,t.height,
                                                        format,width,height);
     // The producer holds unquantized RGBA. RGB5A3 needs a decoded view,
@@ -1226,6 +1238,10 @@ void stop() {
     if(initialized && frontend)
         std::fprintf(stderr,"[native-gx-parser] borrowed=%llu copied-input=%llu\n",
             (unsigned long long)frontend->borrowed_bytes(),(unsigned long long)frontend->copied_bytes());
+#elif GCNLLR_RETAIL_PIPELINE
+    if(initialized && frontend)
+        std::fprintf(stderr,"[native-gx-parser] incomplete-appends=%llu\n",
+            (unsigned long long)frontend->partial_appends());
 #endif
     if (initialized && std::getenv("GCNLLR_GPU_TRACE")) {
         std::fprintf(stderr,"[native-gx-fifo-tail] ");
@@ -1492,7 +1508,7 @@ int start(const GcnllrNativeGxConfig* input) {
             // view, then observes memory only if conversion really needs it.
             *data=range.data;*available=range.available;return true;
         },nullptr);
-        gcnllr_aurora_retail_reset();retail_texture_ids.clear();aurora::gx::clear_static_texture_cache();
+        gcnllr_aurora_retail_reset();gcnllr_aurora_retail_fit(1.f,1.f);retail_texture_ids.clear();aurora::gx::clear_static_texture_cache();
         retail_active=true;
         std::fprintf(stderr,"[native-gx-pipeline] provider=aurora-retail packet_frontend=0 gxcore_state_owner=0\n");
 #endif
@@ -1522,7 +1538,7 @@ int start(const GcnllrNativeGxConfig* input) {
             // boundaries before its bounded ring fills. Keep the handoff as
             // one stream, including partial-command carry, instead of forcing
             // a parse/erase/packet handoff for every 1 KiB of guest commands.
-            if(!bytes.empty() && (!frontend->write_fifo(bytes) || !flush_commands()))
+            if(!bytes.empty() && (!frontend->write_fifo(bytes) || !flush_commands(true)))
                 throw std::runtime_error(frontend->last_error() ? frontend->last_error() : "Native FIFO resource validation failed");
             if(flush) {
                 if(!flush_commands())throw std::runtime_error("Native FIFO barrier failed");
@@ -1573,7 +1589,7 @@ int fifo(const uint8_t* bytes,uint32_t size) {
 #endif
             Measure measurement(fifo_cost);
             invalidate_memory_observations();sink->memory_boundary();
-            if (!frontend->write_fifo({bytes,size}) || !flush_commands())
+            if (!frontend->write_fifo({bytes,size}) || !flush_commands(true))
                 throw std::runtime_error(frontend->last_error() ? frontend->last_error() : "Native FIFO resource validation failed");
 #if GCNLLR_ASYNC_COPIES
             // Owner-thread translation eliminates a condition-variable
@@ -1601,8 +1617,8 @@ int drain() {
         return !failed.load();
     } catch (const std::exception& e) { fail(e.what());return 0; }
 }
-void status(GcnllrNativeGxStatus* output) {
-    if (!output) return;
+template<bool Live>
+void observe(GcnllrNativeGxStatus* output,GcWiiNativePoll* live) {
     Measure measurement(status_cost);
     try {
         if(initialized)gcnllr::gpu_bridge::validate_submission();
@@ -1617,6 +1633,13 @@ void status(GcnllrNativeGxStatus* output) {
         recording.lock();
     }
     if (initialized) pump();
+    if constexpr (Live) {
+        profile_report();
+        live->display_copies=state.display_copies;
+        live->failed=failed.load();live->quit=state.quit;
+        live->pad=state.pad;live->pointer=state.pointer;
+        return;
+    }
     const auto& cache=aurora::gfx::gxcore::texture_cache_stats();
     state.texture_generation_hits=cache.generation_hits;state.texture_hashes=cache.hashed_lookups;
     aurora::gfx::gxcore::efb_copy_memory_stats(&state.verified_copy_hits,&state.verified_copy_misses);
@@ -1662,6 +1685,12 @@ void status(GcnllrNativeGxStatus* output) {
     output->copy_encode_ns=counted::get(c.copy_encode_ns);
     output->copy_write_ns=copy_write_ns.load(std::memory_order_relaxed);
     output->owned_copy_capture_ns=owned_copy_capture_ns.load(std::memory_order_relaxed);
+}
+void status(GcnllrNativeGxStatus* output) {
+    if(output)observe<false>(output,nullptr);
+}
+void poll_live(GcWiiNativePoll* live) {
+    if(live)observe<true>(nullptr,live);
 }
 int service() {
     if(!initialized || failed.load())return 0;
@@ -1804,7 +1833,7 @@ const GcnllrNativeGxApi api={GCNLLR_NATIVE_GX_ABI,start,fifo,drain,status,peek,s
         |(GCNLLR_ASYNC_COPIES ? GCNLLR_NATIVE_GX_STREAMED_COPY : 0u)
         |(GCNLLR_COMPOSED_SCANOUT ? GCNLLR_NATIVE_GX_DEFERRED_RETIREMENT : 0u)
         |(GCNLLR_GPU_OWNED_DISPLAY ? GCNLLR_NATIVE_GX_DISPLAY_COLOR|GCNLLR_NATIVE_GX_COPY_RANGE : 0u)
-        |(GCNLLR_GPU_OWNED_TEXTURES ? GCNLLR_NATIVE_GX_TEXTURE_VIEWS : 0u)
+        |((GCNLLR_GPU_OWNED_TEXTURES || GCNLLR_NATIVE_TYPED_OUTPUT) ? GCNLLR_NATIVE_GX_TEXTURE_VIEWS : 0u)
         |(GCNLLR_GX_COOPERATIVE_VI && !GCNLLR_GPU_OWNED_DISPLAY ? GCNLLR_NATIVE_GX_COMPOSED_SCANOUT : 0u)
         |(!GCNLLR_GX_FIFO_WORKER && !GCNLLR_ASYNC_COPIES && !GCNLLR_COMPOSED_SCANOUT && !GCNLLR_GX_COOPERATIVE_VI &&
           !GCNLLR_RESIDENT_XFB ? GCNLLR_NATIVE_GX_SERIAL_RAM_WRITES : 0u),
@@ -1835,6 +1864,11 @@ const GcWiiNativeDisplayApi display_api={GC_WII_NATIVE_DISPLAY_ABI,display_aspec
 #else
 #define GCNLLR_EXPORT __attribute__((visibility("default")))
 #endif
+extern "C" GCNLLR_EXPORT void gc_wii_native_output_totals(uint64_t* frame,uint64_t* staging,uint64_t* layers) {
+    *frame=gcnllr::hitch::frameSlotNs.load(std::memory_order_relaxed);
+    *staging=gcnllr::hitch::stagingSlotNs.load(std::memory_order_relaxed);
+    *layers=gcnllr::hitch::generatedLayers.load(std::memory_order_relaxed);
+}
 extern "C" GCNLLR_EXPORT void gcnllr_native_gx_set_hitch_sink(GcnHitchEmit emit,GcnHitchCount count) {
     gcnllr::hitch::sink=emit;
     gcnllr::hitch::counter=count;
@@ -1893,9 +1927,18 @@ extern "C" uint64_t gcnllr_aurora_retail_array(const void* data,uint32_t bytes,u
     if(!gcnllr::gx_address(config,data,bytes,address))
         throw std::runtime_error("Native retail array exceeds consumer memory");
     const auto* begin=static_cast<const uint8_t*>(data);
+#if GCNLLR_EXACT_GEOMETRY
+    // Persistent typed geometry uses neither stopped-writer scopes nor a
+    // prior prefix. Resolve pending GPU bytes first, then obtain a version
+    // for this specific physical span by comparing the whole live source.
+    if(!observe_pending_memory(address,bytes))throw std::runtime_error("GX array observation failed");
+    const auto identity=retail_texture_ids.identify({address,bytes,0,0,UINT32_MAX,0},
+        begin,[](uint64_t*){return false;},0,slot);
+#else
     const auto identity=array_writers_stopped
         ? retail_texture_ids.array_prefix(address,begin,bytes,array_read_scope,slot)
         : retail_identity({address,bytes,0,0,UINT32_MAX,0},begin,false,slot);
+#endif
     return (uint64_t(identity.first)<<32)|identity.second;
 }
 extern "C" bool gcnllr_aurora_retail_texture(const void* data,uint32_t bytes,uint32_t width,
@@ -2001,6 +2044,9 @@ extern "C" bool gcnllr_aurora_retail_bp(uint32_t reg,uint32_t value) {
     return true;
 }
 #endif
+extern "C" GCNLLR_EXPORT GcWiiNativePollFn gc_wii_native_get_poll(uint32_t abi) {
+    return abi==GC_WII_NATIVE_POLL_ABI ? poll_live : nullptr;
+}
 extern "C" GCNLLR_EXPORT const GcnllrNativeGxApi* gcnllr_native_gx_get_api(uint32_t abi) {
     return abi==GCNLLR_NATIVE_GX_ABI ? &api : nullptr;
 }
@@ -2166,6 +2212,17 @@ extern "C" GCNLLR_EXPORT int gcnllr_native_gx_depth_points(uint32_t* records,uin
         if(depth_batches.size()>16)throw std::runtime_error("Deferred depth queue stopped retiring");
         return 1;
     } catch(const std::exception& e) {fail(e.what());return 0;}
+}
+
+extern "C" GCNLLR_EXPORT int gc_wii_native_gx_fit(float x,float y) {
+#if GCNLLR_RETAIL_PIPELINE
+    if(!(x>0 && x<=1 && y>0 && y<=1) || !retail_active || !frontend || !flush_commands())return 0;
+    flush_geometry();
+    gcnllr_aurora_retail_fit(x,y);
+    return 1;
+#else
+    (void)x;(void)y;return 0;
+#endif
 }
 
 extern "C" GCNLLR_EXPORT int gcnllr_native_gx_ui_transform(float sx,float sy,float ax,float ay) {
