@@ -30,6 +30,35 @@ static inline bool gcn_cp_read_pending(const GcnCp* cp) {
     return cp->gp_read_enable && gcn_cp_fifo_rw_distance(cp)>=GCN_CP_GATHER_PIPE_SIZE &&
         !gcn_cp_at_breakpoint(cp);
 }
+/* Native producer/consumer handoff, as in gcnllr's linked gather path.
+ * The public FIFO write remains observable. When it is also the next read,
+ * transfer the producer bytes directly to an ordered host command stream.
+ * A disconnected ring, pending older bytes or breakpoint stays with the
+ * normal reader. No renderer callback runs inside a guest store. */
+typedef struct {
+    u8 data[8192];
+    u32 size;
+    u64 bytes,submissions;
+} GcnFifoStream;
+static inline bool gcn_fifo_stream_append(GcnFifoStream* stream,GcnCp* cp,u32 at,const u8* bytes) {
+    if(!cp->gp_link_enable || !cp->gp_read_enable || gcn_cp_at_breakpoint(cp) ||
+       gcn_cp_fifo_rw_distance(cp)!=GCN_CP_GATHER_PIPE_SIZE ||
+       gcn_cp_fifo_read_pointer(cp)!=at ||
+       stream->size>sizeof(stream->data)-GCN_CP_GATHER_PIPE_SIZE)return false;
+    memcpy(stream->data+stream->size,bytes,GCN_CP_GATHER_PIPE_SIZE);
+    stream->size+=GCN_CP_GATHER_PIPE_SIZE;
+    stream->bytes+=GCN_CP_GATHER_PIPE_SIZE;
+    gcn_cp_gpu_consume_chunk(cp);
+    return true;
+}
+static inline bool gcn_fifo_stream_submit(GcnFifoStream* stream,void* user,
+                                           int (*submit)(void*,const u8*,u32)) {
+    if(!stream->size)return true;
+    const u32 size=stream->size;
+    stream->size=0; /* a failed submission is terminal and cannot be retried */
+    ++stream->submissions;
+    return submit && submit(user,stream->data,size);
+}
 static inline bool gcn_cp_consume_pending(GcnCp* cp,void* user,
                                           bool (*ingest)(void*,u32),
                                           bool (*committed)(void*)) {

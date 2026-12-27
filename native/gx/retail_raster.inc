@@ -13,6 +13,10 @@ static float machine_ui_scale_x=1.f,machine_ui_scale_y=1.f,machine_ui_anchor_x=0
 // Expand the visible clip volume of the full-size scene. Smaller viewports
 // supply textures (shadow maps, etc.) and keep their own coordinates.
 static float machine_fit_x=1.f,machine_fit_y=1.f;
+static float frame_projection_x{},frame_projection_y{};
+extern "C" void gcnllr_aurora_retail_frame_projection(float x,float y) {
+    frame_projection_x=x;frame_projection_y=y;machine_raster_dirty=true;
+}
 extern "C" void gcnllr_aurora_retail_fit(float x,float y) {
     if(machine_fit_x==x && machine_fit_y==y)return;
     machine_fit_x=x;machine_fit_y=y;machine_raster_dirty=true;
@@ -65,25 +69,117 @@ static std::optional<float> machine_constant_depth() {
 
 // A full-frame feedback texture already contains the expanded scene.
 // Mapping it to the centered HUD rectangle applies the correction twice.
-static bool machine_screen_source() {
+extern "C" bool gcnllr_aurora_scene_capture(u32 address,u32 width,u32 height);
+static bool machine_screen_source(bool perspective) {
     const auto& bp=g_gxState.bpRegCache;
+    if(perspective && (bp[0x40]&0x10u))return false;
     const u32 last=(bp[0]>>10)&15u;
     for(u32 i=0;i<=last;++i) {
         const u32 order=bp[0x28+i/2]>>((i&1u)*12);
         if(!(order&0x40u))continue;
         const u32 unit=order&7u,bank=(unit&3u)+(unit>=4?0x20u:0u);
         const u32 image=bp[0x88+bank],w=(image&1023u)+1,h=((image>>10)&1023u)+1;
-        if(w>=160 && w<=640 && 640%w==0 && 480u*w==640u*h)return true;
+        if(w<80 || w>640)continue;
+        // Later blur stages can read a downsampled tile after the GPU
+        // copy was materialized. Use the actual XF height for the chain.
+        if(!perspective && (w==640 || w==320 || w==160 || w==80)) {
+            const auto scale=640/w;
+            if((w>=160 && h*scale==480) ||
+                std::abs(float(h*scale)-2.f*std::abs(machine_viewport[1]))<=.51f)return true;
+        }
+        // Retail viewports can be 448 lines. Recognize frame copies from
+        // their producer, including the half-size postprocessing surface.
+        // Leave world geometry which writes depth in its own projection.
+        if(h*640u<400u*w || h*640u>528u*w)continue;
+        const u32 address=texture_physical_base(bp[0x94+bank]);
+        const bool copied=gcnllr_aurora_scene_capture(address,w,h);
+        if(copied)return true;
     }
     return false;
 }
 
-static void machine_raster() {
+static bool gcnllr_projection_perspective() {
+    float last;
+    std::memcpy(&last,reinterpret_cast<const unsigned char*>(&machine_projection)+15*sizeof(float),sizeof(last));
+    return last==0.f;
+}
+// Work in projected coordinates. Layout panes use a local rectangle and
+// an XF transform, while fades often pass the whole rectangle directly.
+enum class FrameRole { Center, Screen, Left, Right };
+static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size_t count) {
+    constexpr auto center=FrameRole::Center;
+    if(!data || !stride || count<4 || count>128 || g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT)return center;
+    size_t offset=0;
+    for(int a=0;a<GX_VA_POS;++a)offset+=g_gxState.vtxDesc[a]!=GX_NONE;
+    const auto& pos=g_gxState.vtxFmts[fmt].attrs[GX_VA_POS];
+    const size_t unit=pos.type==GX_F32?4:(pos.type==GX_S16 || pos.type==GX_U16)?2:1;
+    const bool xyz=pos.cnt==GX_POS_XYZ;
+    if(offset+unit*(xyz?3:2)>stride)return center;
+    auto decode=[&](const u8* v) {
+        if(unit==4) {
+            const u32 bits=u32(v[0])<<24|u32(v[1])<<16|u32(v[2])<<8|u32(v[3]);
+            float f;
+            std::memcpy(&f,&bits,sizeof(f));
+            return f;
+        }
+        const int n=unit==2?int(v[0])*256+v[1]:v[0];
+        return std::ldexp(float(pos.type==GX_S16?int16_t(n):pos.type==GX_S8?int8_t(n):n),-int(pos.frac));
+    };
+    float left=1e9f,right=-1e9f,bottom=1e9f,top=-1e9f;
+    for(size_t i=0;i<count;++i) {
+        const u8* vertex=data+i*stride;
+        const unsigned idx=g_gxState.vtxDesc[GX_VA_PNMTXIDX]!=GX_NONE ? vertex[0]/3 : g_gxState.currentPnMtx;
+        if(idx>=MaxPnMtx)return center;
+        float m[3][4];
+        std::memcpy(m,&g_gxState.pnMtx[idx].pos,sizeof(m));
+        const u8* v=vertex+offset;
+        const float x=decode(v),y=decode(v+unit),z=xyz?decode(v+unit*2):0.f;
+        auto eye=[&](int a){return m[a][0]*x+m[a][1]*y+m[a][2]*z+m[a][3];};
+        const float u=eye(0)*machine_projection.m0[0]+machine_projection.m0[3];
+        const float t=eye(1)*machine_projection.m1[1]+machine_projection.m1[3];
+        if(!std::isfinite(u) || !std::isfinite(t))return center;
+        left=std::min(left,u);right=std::max(right,u);
+        bottom=std::min(bottom,t);top=std::max(top,t);
+    }
+    // A post-processing pass may build the next texture in one corner
+    // of the EFB. Its coordinates and clip rectangle belong to that tile.
+    const auto& bp=g_gxState.bpRegCache;
+    const u32 order=bp[0x28];
+    if(left<=-.987f && top>=.987f && std::abs(bottom+right)<.025f &&
+       (std::abs(right)<.025f || std::abs(right+.5f)<.025f || std::abs(right+.75f)<.025f))
+        return FrameRole::Screen;
+    // A screen-wide horizontal bar must reach the sides even when it
+    // covers only part of the height (letterboxing and vertical wipes).
+    if(left<=-.987f && right>=.987f && (machine_fit_y==1.f || (bottom<=-.987f && top>=.987f)))
+        return FrameRole::Screen;
+    // Only translate compact corner panes. Do not relocate the center
+    // reticle, world-space markers, or a layout with explicit framing.
+    if(!(order&0x40u) || right<=left || top<=bottom || machine_fit_x>=1.f || machine_ui_scale_x!=1.f || machine_view_scale!=1.f ||
+       (g_gxState.bpRegCache[0x40]&0x11u) || right-left>.45f || top-bottom>.55f ||
+       (bottom<.36f && top>-.36f) || left< -1.12f || right>1.12f)return center;
+    return right<-.45f ? FrameRole::Left : left>.45f ? FrameRole::Right : center;
+}
+static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=GX_VTXFMT0,size_t count=0) {
     if(!machine_viewport_valid || !machine_projection_valid)return;
     const auto depth=machine_constant_depth();
-    static bool prior_screen;
-    const bool screen=(machine_fit_x!=1.f || machine_fit_y!=1.f) && machine_screen_source();
-    if(screen!=prior_screen){prior_screen=screen;machine_raster_dirty=true;}
+    static FrameRole prior_role=FrameRole::Center;
+    const bool perspective_input=gcnllr_projection_perspective();
+    const bool full_view=(machine_fit_x!=1.f || machine_fit_y!=1.f) &&
+                   std::abs(machine_viewport[0])>=300.f && std::abs(machine_viewport[1])>=200.f;
+    auto role=FrameRole::Center;
+    if(full_view) {
+        if(machine_screen_source(perspective_input))role=FrameRole::Screen;
+        else if(!perspective_input)role=ortho_frame_role(fmt,data,stride,count);
+        // An indexed frame mesh has its own perspective camera. Cover
+        // the viewport without resizing the direct glyphs and crosshair
+        // that share its camera. Unspecified cameras retain scene fit.
+        if(perspective_input && frame_projection_x>0.f &&
+           std::abs(machine_projection.m0[0]-frame_projection_x)<.001f &&
+           std::abs(machine_projection.m1[1]-frame_projection_y)<.001f &&
+           g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT)role=FrameRole::Screen;
+    }
+    if(role!=prior_role){prior_role=role;machine_raster_dirty=true;}
+    const float anchor=role==FrameRole::Left?-1.f:role==FrameRole::Right?1.f:0.f;
     if(!machine_raster_dirty && !depth) {
         // Typed host draws share the command encoder but own their raster.
         // The original machine inputs did not change, so restore the already
@@ -114,11 +210,11 @@ static void machine_raster() {
         if(machine_ui_scale_y!=1.f)
             projection[1][i]=machine_ui_scale_y*projection[1][i]+(1.f-machine_ui_scale_y)*machine_ui_anchor_y*projection[3][i];
     }
-    const bool fit=(!screen || projection[3][3]==0.f) && (machine_fit_x!=1.f || machine_fit_y!=1.f) &&
-                   std::abs(machine_viewport[0])>=300.f && std::abs(machine_viewport[1])>=200.f;
+    const bool fit=full_view && role!=FrameRole::Screen;
     const bool perspective=projection[3][3]==0.f;
     if(fit) {
-        for(float& c:projection[0])c*=machine_fit_x;
+        for(unsigned i=0;i<4;++i)
+            projection[0][i]=machine_fit_x*projection[0][i]+(1.f-machine_fit_x)*anchor*projection[3][i];
         for(float& c:projection[1])c*=machine_fit_y;
     }
     // GX applies the viewport scale before saturating the resulting Z.
@@ -146,7 +242,7 @@ static void machine_raster() {
     // A full-scene scissor must not clip the newly exposed geometry.
     // Keep smaller panel and mask rectangles registered to their contents.
     if(fit && !perspective) {
-        if(left>0 || right<640)clip(left,right,640,machine_fit_x,0.f,ui_left,ui_right);
+        if(left>0 || right<640)clip(left,right,640,machine_fit_x,anchor,ui_left,ui_right);
         if(top>0 || bottom<480)clip(top,bottom,480,machine_fit_y,0.f,ui_top,ui_bottom);
     }
     set_logical_scissor({ui_left,ui_top,ui_right-ui_left,ui_bottom-ui_top});

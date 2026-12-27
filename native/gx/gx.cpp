@@ -58,6 +58,7 @@ static uint32_t internal_scale=1;
 #include "gx/gx.hpp"
 extern "C" void gcnllr_aurora_retail_reset();
 extern "C" void gcnllr_aurora_retail_fit(float,float);
+extern "C" void gcnllr_aurora_retail_frame_projection(float,float);
 extern "C" void gcnllr_aurora_retail_overlay(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,float);
 extern "C" void gcnllr_aurora_retail_overlay_split(float,float);
 extern "C" void gcnllr_aurora_retail_view_framing(float,float,float);
@@ -626,6 +627,8 @@ struct RetainedCopy {
 #endif
     // For overlapping tile rows the machine owns one contiguous span.
     // Keep the original layout for observers of the packed guest bytes.
+    // True for a full-width EFB capture, including a half-scale copy.
+    bool scene_capture{};
     uint32_t overlap_pitch{};
     uint32_t overlap_row_bytes{};
 };
@@ -1056,6 +1059,8 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
             std::lock_guard lock(retained_mutex);
             invalidate_overlapping_texture_producers(descriptor);
             auto& inserted=retained_copies.emplace(descriptor.token,RetainedCopy{descriptor,{},std::move(texture)}).first->second;
+            inserted.scene_capture=command.width>=600 && command.width<=640 && command.src_x<=640-command.width &&
+                command.height>=400 && command.height<=528;
             inserted.transfer=std::move(transfer);
             if(stride<row_bytes && rows>1) {
                 // No decoded GPU view represents this aliased layout.
@@ -1514,7 +1519,9 @@ int start(const GcnllrNativeGxConfig* input) {
             // view, then observes memory only if conversion really needs it.
             *data=range.data;*available=range.available;return true;
         },nullptr);
-        gcnllr_aurora_retail_reset();gcnllr_aurora_retail_fit(1.f,1.f);retail_texture_ids.clear();aurora::gx::clear_static_texture_cache();
+        gcnllr_aurora_retail_reset();gcnllr_aurora_retail_fit(1.f,1.f);
+        gcnllr_aurora_retail_frame_projection(0.f,0.f);
+        retail_texture_ids.clear();aurora::gx::clear_static_texture_cache();
         retail_active=true;
         std::fprintf(stderr,"[native-gx-pipeline] provider=aurora-retail packet_frontend=0 gxcore_state_owner=0\n");
 #endif
@@ -1526,7 +1533,10 @@ int start(const GcnllrNativeGxConfig* input) {
             if(std::setvbuf(frame_times,frame_times_buffer.data(),_IOFBF,frame_times_buffer.size()))
                 throw std::runtime_error("Could not buffer frame-time evidence");
             completion_service_ns=last_completion_service_ns=0;
-            std::fprintf(frame_times,"frame,time_ns,present_call_ns,copy_readback_ns,main_cpu_cycles,completion_service_ns\n");
+            std::fprintf(frame_times,"frame,time_ns,present_call_ns,copy_readback_ns,main_cpu_cycles,completion_service_ns");
+            if(profile && !GCNLLR_GX_FIFO_WORKER)
+                std::fprintf(frame_times,",fifo_calls,fifo_ns,fifo_cycles,copy_cycles,status_cycles,present_cycles");
+            std::fputc('\n',frame_times);
         }
         pump(true);
         if (!gcnllr::gpu_bridge::settle_framebuffer())
@@ -1775,11 +1785,18 @@ int present_impl(const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t str
 #ifdef _WIN32
             QueryThreadCycleTime(GetCurrentThread(),&cycles);
 #endif
-            std::fprintf(frame_times,"%llu,%llu,%llu,%llu,%llu,%llu\n",(unsigned long long)state.presents,
+            std::fprintf(frame_times,"%llu,%llu,%llu,%llu,%llu,%llu",(unsigned long long)state.presents,
                 (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
                 (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count(),
                 (unsigned long long)readback_ns.load(std::memory_order_relaxed),(unsigned long long)cycles,
                 (unsigned long long)(completion_ns-last_completion_service_ns));
+            // Only read owner-thread totals. Copy work may be nested in FIFO.
+            if(profile && !GCNLLR_GX_FIFO_WORKER)
+                std::fprintf(frame_times,",%llu,%llu,%llu,%llu,%llu,%llu",
+                    (unsigned long long)fifo_cost.calls,(unsigned long long)fifo_cost.wall_ns,
+                    (unsigned long long)fifo_cost.cpu_cycles,(unsigned long long)copy_cost.cpu_cycles,
+                    (unsigned long long)status_cost.cpu_cycles,(unsigned long long)present_cost.cpu_cycles);
+            std::fputc('\n',frame_times);
             last_completion_service_ns=completion_ns;
         }
         pump(true);return 1;
@@ -2016,6 +2033,13 @@ std::shared_ptr<aurora::gfx::TextureRef> gcnllr_aurora_retail_owned_ci8(
     return {};
 #endif
 }
+extern "C" bool gcnllr_aurora_scene_capture(uint32_t address,uint32_t width,uint32_t height) {
+    std::lock_guard lock(retained_mutex);
+    const auto it=find_texture_producer(address);
+    if(it==retained_copies.end() || !it->second.scene_capture)return false;
+    const auto& t=it->second.texture;
+    return t.texture && t.width==width && t.height==height;
+}
 extern "C" bool gcnllr_aurora_retail_bp(uint32_t reg,uint32_t value) {
     if(!retail_active)return false;
     sink->bp[reg]=value;sink->bp_seen[reg]=true;
@@ -2221,6 +2245,18 @@ extern "C" GCNLLR_EXPORT int gcnllr_native_gx_depth_points(uint32_t* records,uin
         if(depth_batches.size()>16)throw std::runtime_error("Deferred depth queue stopped retiring");
         return 1;
     } catch(const std::exception& e) {fail(e.what());return 0;}
+}
+
+extern "C" GCNLLR_EXPORT int gc_wii_native_gx_frame_projection(float x,float y) {
+#if GCNLLR_RETAIL_PIPELINE
+    if(!std::isfinite(x) || !std::isfinite(y) || x<=0.f || y<=0.f ||
+       !retail_active || !frontend || !flush_commands())return 0;
+    flush_geometry();
+    gcnllr_aurora_retail_frame_projection(x,y);
+    return 1;
+#else
+    (void)x;(void)y;return 0;
+#endif
 }
 
 extern "C" GCNLLR_EXPORT int gc_wii_native_gx_fit(float x,float y) {

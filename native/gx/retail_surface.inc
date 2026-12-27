@@ -92,7 +92,7 @@ static void machine_finish_surface() {
 #endif
     machine_prepare_arrays(arrays,(uploaded||persistent)?0:surface.vertices.size(),
                            (uploaded||persistent)?0:surface.indices.size());
-    machine_raster();
+    machine_raster(surface.vertices.data(),surface.layout.stride(),surface.format,surface.count);
     machine_efb_state();
     gcnllr_aurora_retail_draw();
     // Array allocation can start a new frame packet. Its staging ranges
@@ -191,7 +191,14 @@ static void machine_emit_surface_batch() {
     }
     const auto arrays=batch.arrays;
     machine_prepare_arrays(arrays,persistent?0:batch.vertices.size(),persistent?0:batch.indices.size());
-    machine_raster();
+    // A retained layout has the same frame role as its first submission.
+    // Do not re-upload geometry just to recover its rectangle.
+    if(size==1 && retained) {
+        const auto& surface=*batch.surfaces.front();
+        machine_raster(surface.vertices.data(),surface.layout.stride(),surface.format,surface.count);
+    } else if(size==1) {
+        machine_raster(batch.vertices.data(),batch.vertices.size()/batch.count,batch.format,batch.count);
+    } else machine_raster();
     machine_efb_state();
     gcnllr_aurora_retail_draw();
     const auto vertices=persistent ? entry.vertices : gfx::push_verts(batch.vertices.data(),batch.vertices.size(),4);

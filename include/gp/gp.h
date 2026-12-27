@@ -34,6 +34,7 @@
 #include "cpu/cpu.h"
 #include "pi/pi.h"
 #include "cp/cp.h"
+#include "gc_wii/fifo_reader.h"
 
 #define GCN_GP_BASE  0xCC008000u
 #define GCN_GP_SIZE  0x20u           /* the 32-byte gather-pipe window */
@@ -48,6 +49,7 @@ typedef struct {
     GcnCp* cp;                               /* CP side (link/status/interrupt) */
     void (*drain)(void* user);
     void* drain_user;
+    GcnFifoStream* stream; /* optional linked host consumer, never owns unlinked lists */
 } GcnGp;
 
 void gcn_gp_init(GcnGp* gp, GcnPi* pi, GcnCp* cp);

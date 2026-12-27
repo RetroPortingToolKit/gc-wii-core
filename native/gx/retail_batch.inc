@@ -40,7 +40,8 @@ static void machine_flush_batch() {
     }
     const auto arrays=batch.arrays;
     machine_prepare_arrays(arrays,batch.vertices.size(),batch.indices.size());
-    machine_raster();machine_efb_state();
+    machine_raster(batch.vertices.data(),batch.vertices.size()/batch.count,batch.format,batch.count);
+    machine_efb_state();
     gcnllr_aurora_retail_draw();
     const auto vertices=gfx::push_verts(batch.vertices.data(),batch.vertices.size(),4);
     const auto indices=gfx::push_indices(batch.indices.data(),batch.indices.size(),4);

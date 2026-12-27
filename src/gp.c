@@ -86,6 +86,9 @@ static void gp_flush_burst(GcnGp* gp, CPUState* cpu) {
     _Static_assert(GCN_CP_GATHER_PIPE_SIZE==GCN_GP_GATHER_SIZE,"CP/GP burst size");
     gcn_cp_publish_gather(gp->cp,&pi->reg[GCN_PI_FIFO_WPTR>>2],wptr,&base,&end,
                           destination,gp->stage,cpu,gp_published,NULL);
+    /* Transfer the completed span before a crossing store can reuse stage. */
+    if(gp->stream && destination && !cpu->halted)
+        gcn_fifo_stream_append(gp->stream,gp->cp,wptr,gp->stage);
 }
 
 u32 gcn_gp_read(void* user, CPUState* cpu, u32 addr, u8 size) {
