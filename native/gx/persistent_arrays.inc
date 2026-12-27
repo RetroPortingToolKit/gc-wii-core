@@ -29,23 +29,24 @@ static struct MachineGeometryStatistics {
 } machine_geometry_stats;
 
 #if GCNLLR_EXACT_GEOMETRY
-// The identity high word is unique to one (physical address, byte count)
-// for the session. A changed source advances its low word before we look
-// up an immutable GPU range. Never promote on the first frame of a version.
+// The high word identifies the array base. The low word changes on a
+// mutation of previously observed bytes. A shorter draw can reuse the
+// uploaded prefix, but extending the range requires a new upload.
 static MachineArrayBinding machine_exact_binding(const void* data,uint32_t bytes,uint64_t identity) {
     if(!identity || !bytes)return {};
     auto& entry=machine_arrays[uint32_t(identity>>32)];
     const auto frame=gfx::current_frame_id();
-    if(entry.version!=identity || entry.bytes!=bytes) {
+    if(entry.version!=identity || entry.bytes<bytes) {
         entry={.bytes=bytes,.version=identity,.first_frame=frame};
         return {};
     }
     const auto generation=gfx::persistent_geometry_generation();
-    if(entry.arena==generation && entry.range.size==bytes) {
+    if(entry.arena==generation && entry.range.size>=bytes) {
         ++machine_geometry_stats.array_hits;
         return {entry.range,identity};
     }
-    if(!frame || frame==entry.first_frame)return {};
+    // This call observed only 'bytes'. Never read an unverified tail.
+    if(!frame || frame==entry.first_frame || bytes<entry.bytes)return {};
     const auto range=gfx::retain_geometry(gfx::GeometryKind::arrays,static_cast<const uint8_t*>(data),bytes);
     if(!range.size)return {};
     entry.range=range;entry.arena=generation;

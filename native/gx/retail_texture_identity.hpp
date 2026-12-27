@@ -65,16 +65,24 @@ public:
     // Indexed draws reference prefixes of the same array. Extending a verified
     // prefix preserves its identity. Aurora checks the GPU upload length before
     // using it. A mutation in previously seen bytes invalidates old uploads.
-    std::pair<uint32_t,uint32_t> array_prefix(uint32_t address,const uint8_t* data,uint32_t size,uint64_t scope,uint32_t slot=0) {
-        if (!scope || !data || !size) throw std::runtime_error("Invalid native vertex array span");
+    using ArrayEpoch=uint64_t (*)(uint32_t address,uint32_t bytes);
+    std::pair<uint32_t,uint32_t> array_prefix(uint32_t address,const uint8_t* data,uint32_t size,uint64_t scope,uint32_t slot=0,ArrayEpoch epoch_for=nullptr) {
+        if (!data || !size) throw std::runtime_error("Invalid native vertex array span");
         ++queries;
         auto& hit=array_hits_[slot&31];
         if (!hit || hit->first!=address) hit=&*arrays_.try_emplace(address).first;
         auto& entry=hit->second;
-        if (entry.scope!=scope) {
+        // Check the exact prefix already verified, even when the new draw
+        // only uses a fraction of it. An epoch query never reads the tail.
+        // A write, a pending copy or an unavailable observer invalidates
+        // that proof. Only compare or copy bytes used by the actual draw.
+        if (!scope || entry.scope!=scope) {
             entry.scope=scope;
-            entry.verified=0;
+            if (!scope || !entry.epoch || !epoch_for ||
+                epoch_for(address,entry.verified)!=entry.epoch)
+                entry.verified=0;
         }
+        skipped_bytes+=std::min(size,entry.verified);
         if (size<=entry.verified) {
             ++scope_hits;
             ++reused;
@@ -96,6 +104,7 @@ public:
             ++reused;
         }
         entry.verified=size;
+        entry.epoch=scope && epoch_for ? epoch_for(address,size) : 0;
         return {entry.id,entry.version};
     }
     void clear() {
@@ -108,7 +117,7 @@ public:
     uint64_t compared_bytes{},skipped_bytes{},verified{};
 private:
     struct Entry {uint32_t id{},version{};uint64_t epoch{},scope{};bool valid{};std::vector<uint8_t> snapshot;};
-    struct Array {uint32_t id{},version{},verified{};uint64_t scope{};std::vector<uint8_t> snapshot;};
+    struct Array {uint32_t id{},version{},verified{};uint64_t scope{},epoch{};std::vector<uint8_t> snapshot;};
     struct KeyHash {
         size_t operator()(const Key& key) const noexcept {
             size_t h=key[0];

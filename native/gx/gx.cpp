@@ -200,7 +200,13 @@ bool array_writers_stopped{},resource_writers_stopped{};
 // Worker translation and deferred materialization use their regular observers.
 struct StoppedArrayWriters {
     StoppedArrayWriters() {
+#if GCNLLR_EXACT_GEOMETRY
+        // This FIFO call owns both banks until it publishes an effect.
+        // Pending copies are resolved even on a verified prefix hit.
+        array_writers_stopped=true;
+#else
         array_writers_stopped=!config.pending_read && !config.memory_epoch;
+#endif
 #if GCNLLR_GPU_RESOURCE_EPOCHS
         resource_writers_stopped=config.memory_epoch && !config.texture_epoch;
 #endif
@@ -1928,12 +1934,15 @@ extern "C" uint64_t gcnllr_aurora_retail_array(const void* data,uint32_t bytes,u
         throw std::runtime_error("Native retail array exceeds consumer memory");
     const auto* begin=static_cast<const uint8_t*>(data);
 #if GCNLLR_EXACT_GEOMETRY
-    // Persistent typed geometry uses neither stopped-writer scopes nor a
-    // prior prefix. Resolve pending GPU bytes first, then obtain a version
-    // for this specific physical span by comparing the whole live source.
+    // An indexed draw can use a different length of the same array each
+    // time. A GPU publication ends the scope before we consult the prefix.
     if(!observe_pending_memory(address,bytes))throw std::runtime_error("GX array observation failed");
-    const auto identity=retail_texture_ids.identify({address,bytes,0,0,UINT32_MAX,0},
-        begin,[](uint64_t*){return false;},0,slot);
+    const auto epoch_for=+[](uint32_t start,uint32_t length) -> uint64_t {
+        uint64_t value=0;
+        return config.memory_epoch(config.user,start,length,&value) ? value : 0;
+    };
+    const auto identity=retail_texture_ids.array_prefix(address,begin,bytes,
+        array_writers_stopped ? array_read_scope : 0,slot,config.memory_epoch ? epoch_for : nullptr);
 #else
     const auto identity=array_writers_stopped
         ? retail_texture_ids.array_prefix(address,begin,bytes,array_read_scope,slot)
