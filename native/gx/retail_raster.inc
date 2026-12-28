@@ -145,7 +145,7 @@ static bool gcnllr_projection_perspective() {
 }
 // Work in projected coordinates. Layout panes use a local rectangle and
 // an XF transform, while fades often pass the whole rectangle directly.
-enum class FrameRole { Center, Screen, Left, Right, Corner, Border };
+enum class FrameRole { Center, Screen, Left, Right, Corner, Border, Leaf };
 static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size_t count) {
     constexpr auto center=FrameRole::Center;
     if(!data || !stride || count<4 || count>128 || g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT)return center;
@@ -226,16 +226,34 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
     if(full_view) {
         if(machine_screen_source(perspective_input))role=FrameRole::Screen;
         else if(!perspective_input)role=ortho_frame_role(fmt,data,stride,count);
-        // A decorative border may share the world camera. Only extend
-        // its centered, non-depth-writing mesh once its overscan runs out.
-        if(perspective_input && border_vertices && count==border_vertices &&
-           g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT && !(g_gxState.bpRegCache[0x40]&0x10u) &&
-           g_gxState.currentPnMtx<MaxPnMtx) {
-            float m[3][4];
-            std::memcpy(m,&g_gxState.pnMtx[g_gxState.currentPnMtx].pos,sizeof(m));
-            if(m[2][3]<0.f && std::abs(m[0][3])<.001f && std::abs(m[1][3])<.1f &&
-               std::abs(m[0][0]-1.f)<.001f && std::abs(m[1][1]-1.f)<.001f)
-                role=FrameRole::Border;
+        // Borders can share the world camera. A flat border is one
+        // transparent mesh. During a turn the same frame can be drawn
+        // as opaque, separately rotating leaves with two texture inputs.
+        if(perspective_input && border_vertices && count && count<=border_vertices &&
+           g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT && g_gxState.currentPnMtx<MaxPnMtx) {
+            const auto& bp=g_gxState.bpRegCache;
+            const bool depth_write=(bp[0x40]&0x10u)!=0;
+            const bool flat=!depth_write && count==border_vertices;
+            const bool leaf=depth_write && !(bp[0x41]&3u) &&
+                (bp[0x28]&0x40040u)==0x40040u && (bp[0x28]&7u)!=((bp[0x28]>>12)&7u);
+            // The thin untextured edge follows the last leaf. Its pivot
+            // travels with the free edge, not with the center of the book.
+            const bool edge=prior_role==FrameRole::Leaf && depth_write && count==4 &&
+                !(bp[0x41]&3u) && !(bp[0x28]&0x40040u);
+            if(edge)role=FrameRole::Border;
+            else if(flat || leaf) {
+                float m[3][4];
+                std::memcpy(m,&g_gxState.pnMtx[g_gxState.currentPnMtx].pos,sizeof(m));
+                // Camera motion leaves rounding noise in eye space. Test
+                // the pivot in projected pixels. Leaves rotate about Y,
+                // so their horizontal basis changes throughout the turn.
+                const float depth=-m[2][3];
+                const float x=std::abs(m[0][3]*machine_projection.m0[0]*machine_viewport[0]);
+                const float y=std::abs(m[1][3]*machine_projection.m1[1]*machine_viewport[1]);
+                if(depth>0.f && x<depth && y<depth && std::abs(m[1][1]-1.f)<.001f &&
+                   (leaf || std::abs(m[0][0]-1.f)<.001f))
+                    role=leaf ? FrameRole::Leaf : FrameRole::Border;
+            }
         }
         // An indexed frame mesh has its own perspective camera. Cover
         // the viewport without resizing the direct glyphs and crosshair
@@ -299,7 +317,7 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
     const bool fit=full_view && role!=FrameRole::Screen;
     const bool perspective=projection[3][3]==0.f;
     if(fit) {
-        const float sx=role==FrameRole::Border ? std::max(machine_fit_x,border_min_x) : machine_fit_x;
+        const float sx=(role==FrameRole::Border || role==FrameRole::Leaf) ? std::max(machine_fit_x,border_min_x) : machine_fit_x;
         for(unsigned i=0;i<4;++i)
             projection[0][i]=sx*projection[0][i]+(1.f-sx)*anchor*projection[3][i];
         for(float& c:projection[1])c*=machine_fit_y;
