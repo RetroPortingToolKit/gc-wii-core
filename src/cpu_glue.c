@@ -181,6 +181,7 @@ void ppc_timing_changed(CPUState* cpu) {
     if(cpu==s_time_cpu && s_time_observer)s_time_observer(cpu,s_time_user,true);
 }
 const bool* ppc_native_decrementer_pending(void) {return &s_decrementer_pending;}
+void ppc_restore_decrementer(bool pending) {s_decrementer_pending=pending;}
 bool ppc_decrementer_pending(void) {return s_decrementer_pending;}
 
 void ppc_decrementer_reset(CPUState* cpu) {

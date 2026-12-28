@@ -59,6 +59,10 @@ static DrNativeFunction function_native_at(GcnNativeMachine* m,u32 pc,u32* conti
     const u32 offset=(pc&~0x40000000u)-GC_RAM_BASE;
     if(!m->function_entries || (offset&3u) || offset>=m->cpu->ram_size)return NULL;
     if(m->function_entries[offset/4u])return m->function_entries[offset/4u];
+#ifdef GC_WII_TRY_MODULE
+    const DrNativeFunction module=GC_WII_TRY_MODULE(m,offset+GC_RAM_BASE);
+    if(module)return module;
+#endif
     if(!m->function_points || !(m->function_points[offset>>7]&(1u<<((offset>>2)&31u))))return NULL;
     const u32 address=offset+GC_RAM_BASE;
     const DrNativeEntry* entry=function_containing(dr_native_dol_entries,dr_native_dol_count,address);

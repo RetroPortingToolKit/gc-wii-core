@@ -2247,6 +2247,17 @@ extern "C" GCNLLR_EXPORT int gcnllr_native_gx_depth_points(uint32_t* records,uin
     } catch(const std::exception& e) {fail(e.what());return 0;}
 }
 
+extern "C" void gcnllr_aurora_retail_corner_frame(float);
+extern "C" GCNLLR_EXPORT int gc_wii_native_gx_corner_frame(float scale) {
+#if GCNLLR_RETAIL_PIPELINE
+    if(!(scale>0.f && scale<=1.f) || !retail_active || !frontend || !flush_commands())return 0;
+    flush_geometry();
+    gcnllr_aurora_retail_corner_frame(scale);
+    return 1;
+#else
+    (void)scale;return 0;
+#endif
+}
 extern "C" GCNLLR_EXPORT int gc_wii_native_gx_frame_projection(float x,float y) {
 #if GCNLLR_RETAIL_PIPELINE
     if(!std::isfinite(x) || !std::isfinite(y) || x<=0.f || y<=0.f ||

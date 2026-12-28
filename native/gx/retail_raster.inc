@@ -13,9 +13,12 @@ static float machine_ui_scale_x=1.f,machine_ui_scale_y=1.f,machine_ui_anchor_x=0
 // Expand the visible clip volume of the full-size scene. Smaller viewports
 // supply textures (shadow maps, etc.) and keep their own coordinates.
 static float machine_fit_x=1.f,machine_fit_y=1.f;
-static float frame_projection_x{},frame_projection_y{};
+static float frame_projection_x{},frame_projection_y{},corner_frame_scale=1.f;
+extern "C" void gcnllr_aurora_retail_corner_frame(float scale) {
+    corner_frame_scale=scale;machine_raster_dirty=true;
+}
 extern "C" void gcnllr_aurora_retail_frame_projection(float x,float y) {
-    frame_projection_x=x;frame_projection_y=y;machine_raster_dirty=true;
+    corner_frame_scale=1.f;frame_projection_x=x;frame_projection_y=y;machine_raster_dirty=true;
 }
 extern "C" void gcnllr_aurora_retail_fit(float x,float y) {
     if(machine_fit_x==x && machine_fit_y==y)return;
@@ -98,6 +101,34 @@ static bool machine_screen_source(bool perspective) {
     return false;
 }
 
+// A world mesh can project a copy of the scene back onto itself.
+// Its camera was widened, but XF still supplies the original S,T,Q.
+// Correct the lookup at uniform upload, before the indirect ripple offset.
+// Never write adjusted coordinates back to XF or apply this to regular UVs.
+static u32 projected_copy_slots{};
+static u32 machine_projected_copies() {
+    const auto& bp=g_gxState.bpRegCache;
+    u32 slots=0;
+    for(u32 i=0;i<=((bp[0]>>10)&15u);++i) {
+        const u32 order=bp[0x28+i/2]>>((i&1u)*12);
+        const u32 coord=(order>>3)&7u;
+        if(!(order&0x40u) || coord>=g_gxState.numTexGens)continue;
+        const auto& gen=g_gxState.tcgs[coord];
+        if(gen.src!=GX_TG_POS || gen.type!=GX_TG_MTX3x4 || gen.normalize ||
+           gen.postMtx!=GX_PTIDENTITY || gen.mtx<GX_TEXMTX0 || gen.mtx>=GX_IDENTITY ||
+           g_gxState.vtxDesc[GX_VA_TEX0MTXIDX+coord]!=GX_NONE)continue;
+        const u32 unit=order&7u,bank=(unit&3u)+(unit>=4?0x20u:0u);
+        const u32 image=bp[0x88+bank],w=(image&1023u)+1,h=((image>>10)&1023u)+1;
+        if(gcnllr_aurora_scene_capture(texture_physical_base(bp[0x94+bank]),w,h))
+            slots|=1u<<((gen.mtx-GX_TEXMTX0)/3);
+    }
+    return slots;
+}
+extern "C" u32 gcnllr_retail_projected_copies(float* sx,float* sy) {
+    *sx=machine_fit_x;*sy=machine_fit_y;
+    return projected_copy_slots;
+}
+
 static bool gcnllr_projection_perspective() {
     float last;
     std::memcpy(&last,reinterpret_cast<const unsigned char*>(&machine_projection)+15*sizeof(float),sizeof(last));
@@ -105,7 +136,7 @@ static bool gcnllr_projection_perspective() {
 }
 // Work in projected coordinates. Layout panes use a local rectangle and
 // an XF transform, while fades often pass the whole rectangle directly.
-enum class FrameRole { Center, Screen, Left, Right };
+enum class FrameRole { Center, Screen, Left, Right, Corner };
 static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size_t count) {
     constexpr auto center=FrameRole::Center;
     if(!data || !stride || count<4 || count>128 || g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT)return center;
@@ -152,11 +183,14 @@ static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size
     // covers only part of the height (letterboxing and vertical wipes).
     if(left<=-.987f && right>=.987f && (machine_fit_y==1.f || (bottom<=-.987f && top>=.987f)))
         return FrameRole::Screen;
-    // Only translate compact corner panes. Do not relocate the center
+    // Compact side prompts can sit halfway up a vertical edge. Require
+    // their full bounds near the margin so middle-screen layouts stay put.
+    const bool side=left>.64f || right<-.64f;
+    // Only translate compact edge panes. Do not relocate the center
     // reticle, world-space markers, or a layout with explicit framing.
     if(!(order&0x40u) || right<=left || top<=bottom || machine_fit_x>=1.f || machine_ui_scale_x!=1.f || machine_view_scale!=1.f ||
        (g_gxState.bpRegCache[0x40]&0x11u) || right-left>.45f || top-bottom>.55f ||
-       (bottom<.36f && top>-.36f) || left< -1.12f || right>1.12f)return center;
+       (!side && bottom<.36f && top>-.36f) || left< -1.12f || right>1.12f)return center;
     return right<-.45f ? FrameRole::Left : left>.45f ? FrameRole::Right : center;
 }
 static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=GX_VTXFMT0,size_t count=0) {
@@ -178,8 +212,20 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
            std::abs(machine_projection.m1[1]-frame_projection_y)<.001f &&
            g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT)role=FrameRole::Screen;
     }
+    // Keep the whole alternate overlay in one coordinate space. Its
+    // direct glyphs and indexed backing use the same camera.
+    if(corner_frame_scale<1.f && perspective_input && frame_projection_x>0.f &&
+       std::abs(machine_viewport[0])>=300.f && std::abs(machine_viewport[1])>=200.f &&
+       std::abs(machine_projection.m0[0]-frame_projection_x)<.001f &&
+       std::abs(machine_projection.m1[1]-frame_projection_y)<.001f)role=FrameRole::Corner;
+    const u32 copies=full_view && perspective_input && role==FrameRole::Center ?
+        machine_projected_copies():0;
+    if(copies!=projected_copy_slots) {
+        projected_copy_slots=copies;
+        g_gxState.stateDirty=true;
+    }
     if(role!=prior_role){prior_role=role;machine_raster_dirty=true;}
-    const float anchor=role==FrameRole::Left?-1.f:role==FrameRole::Right?1.f:0.f;
+    const float anchor=(role==FrameRole::Left || role==FrameRole::Corner)?-1.f:role==FrameRole::Right?1.f:0.f;
     if(!machine_raster_dirty && !depth) {
         // Typed host draws share the command encoder but own their raster.
         // The original machine inputs did not change, so restore the already
@@ -209,6 +255,13 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
             projection[0][i]=machine_ui_scale_x*projection[0][i]+(1.f-machine_ui_scale_x)*machine_ui_anchor_x*projection[3][i];
         if(machine_ui_scale_y!=1.f)
             projection[1][i]=machine_ui_scale_y*projection[1][i]+(1.f-machine_ui_scale_y)*machine_ui_anchor_y*projection[3][i];
+    }
+    if(role==FrameRole::Corner) {
+        for(unsigned i=0;i<4;++i) {
+            const float offset=(1.f-corner_frame_scale)*projection[3][i];
+            projection[0][i]=corner_frame_scale*projection[0][i]-offset;
+            projection[1][i]=corner_frame_scale*projection[1][i]+offset;
+        }
     }
     const bool fit=full_view && role!=FrameRole::Screen;
     const bool perspective=projection[3][3]==0.f;

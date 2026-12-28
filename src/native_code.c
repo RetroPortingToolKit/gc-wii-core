@@ -13,6 +13,12 @@ static u32 s_invalid_count;
 static u32 s_candidate_start, s_candidate_end;
 static GcnNativeCandidateFn s_candidate;
 static GcnNativeCandidateInvalidateFn s_candidate_invalidate;
+static GcnNativeCandidateInvalidateFn s_content_observer;
+
+void gcn_native_code_set_content_observer(GcnNativeCandidateInvalidateFn observer) {
+    s_content_observer=observer;
+}
+
 static bool s_candidate_full_watch = true;
 
 /* Content-staleness companion to s_invalid, consumed by interpreter.c's
@@ -69,6 +75,7 @@ void gcn_native_code_reset(void) {
 
 static void set_candidate(u32 start,u32 end,GcnNativeCandidateFn call,
                           GcnNativeCandidateInvalidateFn invalidate,bool full_watch) {
+    s_content_observer = NULL;
     s_candidate_start = start;
     s_candidate_end = end;
     s_candidate = start < end && end <= GCN_NATIVE_RAM_LIMIT ? call : NULL;
@@ -146,6 +153,7 @@ void gcn_native_code_content_dirty(u32 address, u32 size) {
             (u32)((end>GCN_NATIVE_RAM_LIMIT?GCN_NATIVE_RAM_LIMIT:end)-0x10000000u));
     if (end > bank_limit(offset))
         end = bank_limit(offset);
+    if (s_content_observer) s_content_observer(offset,(u32)(end-offset));
     u32 first = offset >> GCN_CODE_PAGE_SHIFT;
     u32 last = (u32)(end - 1u) >> GCN_CODE_PAGE_SHIFT;
     for (u32 page = first; page <= last; page++) {

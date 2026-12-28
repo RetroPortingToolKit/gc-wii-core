@@ -36,6 +36,17 @@ def shader_info(text, packet_uniform=False, matrix_header=None):
                     '  u32 offset;\n  auto& buf = gfx::machine_uniform_packet(info.uniformSize, offset);')
         text = once(text, '  return gfx::push_uniform(buf.data(), buf.size());',
                     '  return {offset, static_cast<u32>(buf.size() - offset)};')
+    projected_header = Path(__file__).with_name('retail_projected_copy.inc').as_posix()
+    text = once(text, '#include "shader_info.hpp"', '#include "shader_info.hpp"\n#include <cstring>')
+    text = once(text, 'namespace aurora::gx {',
+                'namespace aurora::gx {\n#include "' + projected_header + '"')
+    texture_upload = r"""  float sx, sy;
+  const u32 projected = gcnllr_retail_projected_copies(&sx, &sy);
+  auto appendTexture = [&](u32 slot) {
+    if (projected & (1u << slot)) buf.append(projected_copy_matrix(slot, sx, sy));
+    else buf.append(g_gxState.texMtxs[slot]);
+  };
+"""
     if matrix_header:
         uniform_state = Path(matrix_header).with_name('retail_uniform_state.inc').as_posix()
         text = once(text, '#include "shader_info.hpp"',
@@ -106,9 +117,10 @@ def shader_info(text, packet_uniform=False, matrix_header=None):
 
   for (int i = 0; i < MaxPnMtx; i++) {
     buf.append(g_gxState.pnMtx[i].nrm);
-  }''', '''  if (matrices.fullPositions) {
+  }''', '''''' + texture_upload + '''  if (matrices.fullPositions) {
     for (const auto& matrix : g_gxState.pnMtx) buf.append(matrix.pos);
-    buf.append(g_gxState.texMtxs);
+    if (!projected) buf.append(g_gxState.texMtxs);
+    else for (u32 i = 0; i < MaxTexMtx; ++i) appendTexture(i);
   } else {
     const auto index = g_gxState.currentPnMtx;
     if (index < MaxPnMtx) {
@@ -120,7 +132,8 @@ def shader_info(text, packet_uniform=False, matrix_header=None):
     }
     for (u32 mask = matrices.textureMatrices; mask; mask &= mask - 1u) {
       const u32 slot = std::countr_zero(mask);
-      buf.append(slot < MaxPnMtx ? g_gxState.pnMtx[slot].pos : g_gxState.texMtxs[slot - MaxPnMtx]);
+      if (slot < MaxPnMtx) buf.append(g_gxState.pnMtx[slot].pos);
+      else appendTexture(slot - MaxPnMtx);
     }
   }
   if (matrices.perVertexPosition) {
@@ -131,6 +144,9 @@ def shader_info(text, packet_uniform=False, matrix_header=None):
   }''')
         text = once(text, '      buf.append(g_gxState.ptTexMtxs[i]);',
                     '      if (info.usesPTTexMtx.test(i)) buf.append(g_gxState.ptTexMtxs[i]);')
+    else:
+        text = once(text, '  for (int i = 0; i < MaxTexMtx; i++) {\n    buf.append(g_gxState.texMtxs[i]);\n  }',
+                    texture_upload + '  for (u32 slot = 0; slot < MaxTexMtx; ++slot) appendTexture(slot);')
     text = once(text, '  info.uniformSize += info.loadsTevReg.count() * sizeof(Vec4<float>);', '''  // Color-source texgens consume the lit XF color channels even when TEV
   // never reads raster color. This dependency must participate in both the
   // generated shader and its uniform layout.

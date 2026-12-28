@@ -12,6 +12,10 @@ extern "C" {
  * Registration/reset invalidate the full candidate range.
  * Existing watches, REL observers and dirty/CRC fences are never removed.
  * The original registration API retains its full-range watch behavior. */
+/* Linked function catalogs depend on the bytes, including device writes
+ * that do not invalidate the guest icache. Reset on candidate replacement.
+ * This callback is additional to, and independent of, page invalidation. */
+void gcn_native_code_set_content_observer(GcnNativeCandidateInvalidateFn observer);
 void gcn_native_code_set_candidate_scoped(u32 physical_start,u32 physical_end,
     GcnNativeCandidateFn call,GcnNativeCandidateInvalidateFn invalidate);
 #ifdef __cplusplus

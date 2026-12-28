@@ -15,6 +15,7 @@ typedef struct {
 bool gcn_native_boundary_bind(GcnNativeBoundary*);
 bool gcn_pi_native_boundary(GcnNativeBoundary*);
 const bool* ppc_native_decrementer_pending(void);
+void ppc_restore_decrementer(bool pending);
 /* One checked dispatch on the current machine thread. A successful RFI
  * ends its block. Unbind before any transfer to another execution stack. */
 void gcn_native_watch_rfi(CPUState* cpu,u32* site);
