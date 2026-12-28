@@ -113,9 +113,12 @@ static bool machine_screen_source(bool perspective) {
 // A world mesh can project a copy of the scene back onto itself.
 // Its camera was widened, but XF still supplies the original S,T,Q.
 // Correct the lookup at uniform upload, before the indirect ripple offset.
-// Never write adjusted coordinates back to XF or apply this to regular UVs.
+// Never write adjusted coordinates back to XF. Paper leaves below use
+// a distinct affine mapping because they carry a full view on a curved mesh.
 static u32 projected_copy_slots{};
-static u32 machine_projected_copies() {
+static float leaf_copy_scale=1.f;
+extern "C" float gcnllr_retail_leaf_scale() { return leaf_copy_scale; }
+static u32 machine_projected_copies(bool leaf) {
     const auto& bp=g_gxState.bpRegCache;
     u32 slots=0;
     for(u32 i=0;i<=((bp[0]>>10)&15u);++i) {
@@ -123,13 +126,19 @@ static u32 machine_projected_copies() {
         const u32 coord=(order>>3)&7u;
         if(!(order&0x40u) || coord>=g_gxState.numTexGens)continue;
         const auto& gen=g_gxState.tcgs[coord];
-        if(gen.src!=GX_TG_POS || gen.type!=GX_TG_MTX3x4 || gen.normalize ||
-           gen.postMtx!=GX_PTIDENTITY || gen.mtx<GX_TEXMTX0 || gen.mtx>=GX_IDENTITY ||
+        if(gen.normalize || gen.postMtx!=GX_PTIDENTITY || gen.mtx<GX_TEXMTX0 || gen.mtx>=GX_IDENTITY ||
            g_gxState.vtxDesc[GX_VA_TEX0MTXIDX+coord]!=GX_NONE)continue;
         const u32 unit=order&7u,bank=(unit&3u)+(unit>=4?0x20u:0u);
         const u32 image=bp[0x88+bank],w=(image&1023u)+1,h=((image>>10)&1023u)+1;
-        if(gcnllr_aurora_scene_capture(texture_physical_base(bp[0x94+bank]),w,h))
-            slots|=1u<<((gen.mtx-GX_TEXMTX0)/3);
+        if(leaf) {
+            // The rotating surface combines an already widened scene with
+            // a separate paper mask. Only the scene uses full viewport UVs.
+            if(gen.src!=GX_TG_TEX0 || gen.type!=GX_TG_MTX2x4 ||
+               std::abs(float(w)-2.f*std::abs(machine_viewport[0]))>.51f ||
+               std::abs(float(h)-2.f*std::abs(machine_viewport[1]))>.51f)continue;
+        } else if(gen.src!=GX_TG_POS || gen.type!=GX_TG_MTX3x4 ||
+                  !gcnllr_aurora_scene_capture(texture_physical_base(bp[0x94+bank]),w,h))continue;
+        slots|=1u<<((gen.mtx-GX_TEXMTX0)/3);
     }
     return slots;
 }
@@ -269,9 +278,13 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
        std::abs(machine_viewport[0])>=300.f && std::abs(machine_viewport[1])>=200.f &&
        std::abs(machine_projection.m0[0]-frame_projection_x)<.001f &&
        std::abs(machine_projection.m1[1]-frame_projection_y)<.001f)role=FrameRole::Corner;
-    const u32 copies=full_view && perspective_input && role==FrameRole::Center ?
-        machine_projected_copies():0;
-    if(copies!=projected_copy_slots) {
+    const float paper_scale=std::max(machine_fit_x,border_min_x);
+    const bool leaf=role==FrameRole::Leaf && paper_scale<1.f;
+    const u32 copies=full_view && perspective_input && (role==FrameRole::Center || leaf) ?
+        machine_projected_copies(leaf):0;
+    const float uv_scale=leaf && copies ? paper_scale : 1.f;
+    if(copies!=projected_copy_slots || uv_scale!=leaf_copy_scale) {
+        leaf_copy_scale=uv_scale;
         projected_copy_slots=copies;
         g_gxState.stateDirty=true;
     }
@@ -317,7 +330,7 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
     const bool fit=full_view && role!=FrameRole::Screen;
     const bool perspective=projection[3][3]==0.f;
     if(fit) {
-        const float sx=(role==FrameRole::Border || role==FrameRole::Leaf) ? std::max(machine_fit_x,border_min_x) : machine_fit_x;
+        const float sx=(role==FrameRole::Border || role==FrameRole::Leaf) ? paper_scale : machine_fit_x;
         for(unsigned i=0;i<4;++i)
             projection[0][i]=sx*projection[0][i]+(1.f-sx)*anchor*projection[3][i];
         for(float& c:projection[1])c*=machine_fit_y;
