@@ -44,6 +44,7 @@
 #include "host/host_window.h"
 #include "si/si.h"
 #include "vi/yuy2.h"
+#include "remix/gc_remix.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -648,13 +649,43 @@ static void do_present(HWND hwnd) {
     }
     s_rgb_w = w; s_rgb_h = rgb_h; s_have_frame = 1;
 
+    const u32* present_px = s_rgb;
+    u32 present_w = w;
+    u32 present_h = s_gl_active ? h : rgb_h;
+    if (gcn_remix_is_active()) {
+        const u32 rx_in_h = s_gl_active ? h : rgb_h;
+        const size_t rx_n = (size_t)w * (size_t)rx_in_h;
+        for (size_t i = 0; i < rx_n; ++i)
+            s_rgb[i] |= 0xFF000000u;
+        const uint32_t* rx_out = NULL;
+        int rx_w = 0, rx_h = 0, rx_scale = 1;
+        if (gcn_remix_process_frame_argb(s_rgb, w, rx_in_h, &rx_out, &rx_w, &rx_h, &rx_scale) &&
+            rx_out && rx_w > 0 && rx_h > 0) {
+            present_px = rx_out;
+            present_w = (u32)rx_w;
+            present_h = (u32)rx_h;
+            if (!s_gl_active) {
+                const u64 rx_npx = (u64)present_w * (u64)present_h;
+                if (rx_npx > s_rgb_cap) {
+                    u32* n = (u32*)realloc(s_rgb, (size_t)rx_npx * sizeof(u32));
+                    if (n) { s_rgb = n; s_rgb_cap = (u32)rx_npx; }
+                }
+                if (s_rgb && (u64)s_rgb_cap >= rx_npx) {
+                    memcpy(s_rgb, rx_out, (size_t)rx_npx * sizeof(u32));
+                    s_rgb_w = present_w;
+                    s_rgb_h = present_h;
+                }
+            }
+        }
+    }
+
     if (s_gl_active) {
         /* Draw immediately rather than InvalidateRect->WM_PAINT: every field
          * reaching here is already a fresh, complete frame, so deferring
          * through the message queue buys nothing. WM_PAINT still handles GL
          * (redraws this same texture) for expose/resize — see wnd_proc. */
-        gl_upload_texture(s_rgb, w, h);
-        gl_draw_quad(hwnd, w, h);
+        gl_upload_texture(present_px, present_w, present_h);
+        gl_draw_quad(hwnd, present_w, present_h);
     } else {
         InvalidateRect(hwnd, NULL, FALSE);
     }

@@ -18,6 +18,7 @@
 #include "gx/gx_vulkan.h"  /* beads-u2x.1 TLUT/texture residency ring */
 #include "vi/vi.h"         /* screenshot: XFB scanout geometry */
 #include "vi/yuy2.h"       /* screenshot: YUY2->RGB (shared with host_window.c) */
+#include "remix/gc_remix.h"
 #include "si/si.h"         /* set_input: injected pad-report surface */
 #include "di/di.h"         /* insert_disc/eject_disc: runtime disc mount lifecycle */
 #include "host/host_audio.h" /* audio_state: WASAPI queue/signal acceptance */
@@ -952,6 +953,47 @@ static void handle_line(Client* c, const char* line) {
             if (!f) {
                 n = snprintf(s_resp, GCN_DBG_RESP_CAP,
                     "{\"ok\":false,\"error\":\"cannot open output path\"}\n");
+            } else if (gcn_remix_is_active()) {
+                u32* argb = (u32*)malloc((size_t)fb_w * (size_t)fb_h * sizeof(u32));
+                u64 luma_sum = 0;
+                u32 out_w = fb_w, out_h = fb_h;
+                if (argb) {
+                    for (u32 y = 0; y < fb_h; y++) {
+                        const u8* row = cpu->ram + fb_addr + (u64)y * fb_stride;
+                        for (u32 x = 0; x < fb_w; x++) {
+                            const u8* px = row + (x / 2u) * 4u;
+                            u8 rgb[3];
+                            u8 Y = gcn_yuy2_to_rgb(px, (int)(x & 1u), &rgb[0], &rgb[1], &rgb[2]);
+                            argb[(size_t)y * fb_w + x] = 0xFF000000u |
+                                ((u32)rgb[0] << 16) | ((u32)rgb[1] << 8) | rgb[2];
+                            luma_sum += Y;
+                        }
+                    }
+                    const uint32_t* rx_px = NULL;
+                    int rx_w = 0, rx_h = 0, rx_scale = 1;
+                    const uint32_t* src = argb;
+                    if (gcn_remix_process_frame_argb(argb, fb_w, fb_h, &rx_px, &rx_w, &rx_h, &rx_scale) &&
+                        rx_px && rx_w > 0 && rx_h > 0) {
+                        src = rx_px;
+                        out_w = (u32)rx_w;
+                        out_h = (u32)rx_h;
+                    }
+                    fprintf(f, "P6\n%u %u\n255\n", out_w, out_h);
+                    const size_t npx = (size_t)out_w * (size_t)out_h;
+                    for (size_t i = 0; i < npx; ++i) {
+                        u32 c = src[i];
+                        u8 rgb[3] = { (u8)((c >> 16) & 0xFFu), (u8)((c >> 8) & 0xFFu), (u8)(c & 0xFFu) };
+                        fwrite(rgb, 1, 3, f);
+                    }
+                    free(argb);
+                }
+                fclose(f);
+                n = snprintf(s_resp, GCN_DBG_RESP_CAP,
+                    "{\"ok\":true,\"path\":\"%s\",\"width\":%u,\"height\":%u,"
+                    "\"xfb_addr\":%u,\"mean_luma\":%.1f,\"frame\":%llu}\n",
+                    path, out_w, out_h, fb_addr,
+                    (double)luma_sum / ((double)fb_w * fb_h),
+                    (unsigned long long)gcn_gx_frame_count());
             } else {
                 fprintf(f, "P6\n%u %u\n255\n", fb_w, fb_h);
                 u64 luma_sum = 0;

@@ -113,6 +113,7 @@ add_library(gcn_runtime_core STATIC
   src/device_domains.c
   src/seed.c
   src/trace.c
+  src/gc_remix.c
   src/util/crc32.c
   ${GC_WII_POWERPC_CORE_DIR}/src/frontend/decoder.c
   ${GC_WII_POWERPC_CORE_DIR}/src/backend/ppc_cycles.c
@@ -133,7 +134,7 @@ target_include_directories(gcn_runtime_core PRIVATE
 # trace.c emits the shared oracle record format (oracle/trace_format.h).
 target_include_directories(gcn_runtime_core PRIVATE ${GC_WII_TRACE_INCLUDE_DIR})
 if(NOT WIN32)
-  target_link_libraries(gcn_runtime_core PUBLIC m)
+  target_link_libraries(gcn_runtime_core PUBLIC m ${CMAKE_DL_LIBS})
 endif()
 
 # Host executable (M0: applies the seed to a supplied descrambled BS2 dump).

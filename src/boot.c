@@ -112,6 +112,7 @@
 #include "debug/snapshot.h"    /* SNAPSHOT_RESUME: GCN_SNAPSHOT_SAVE/LOAD */
 #include "host/host_audio.h"   /* real AID DMA -> interactive WASAPI output */
 #include "host/host_window.h"  /* GCN_WINDOW=1: opt-in native display window */
+#include "remix/gc_remix.h"
 #include "util/crc32.h"
 #include "descramble_core.h"   /* IPL_SCRAMBLE_END etc. — the M1 integrity check */
 #ifdef GCNLLR_VECTORS
@@ -798,6 +799,7 @@ int main(int argc, char** argv) {
      * just above) so it is up before the dispatch loop runs; a no-op when
      * GCN_WINDOW is unset. */
     gcn_host_window_start(&cpu);
+    gcn_remix_init(NULL, NULL);
 
     /* A caller-requested block budget is authoritative in every mode,
      * headed/debug included: an explicit nonzero max_blocks is explicit
@@ -1026,6 +1028,7 @@ int main(int argc, char** argv) {
     gcn_exi_free(&exi);   /* no-op unless GCN_BOOT_BS1 owned a descrambled buffer */
     gcn_di_free(&di);     /* no-op unless GCN_DISC mounted an image */
     gcn_fifo_set_writer(NULL,NULL,NULL);
+    gcn_remix_shutdown();
     cpu_free(&cpu);
     free(payload);
     return (gcn_dispatch_static_failure() || gcn_host_window_failed() || integrity_failed) ? 2 : 0;

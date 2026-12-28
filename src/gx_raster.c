@@ -149,6 +149,7 @@ static void efb_copy_dump_feed(const u8* base, u32 stride, u32 row_bytes, u32 ro
 }
 #include "gx/gx_memory.h"
 #include "gx/gx_host.h"
+#include "remix/gc_remix.h"
 #if GCN_GX_X86_SIMD
 #include <x86intrin.h>   /* __rdtsc — GCN_GX_STATS attribution only */
 #include <emmintrin.h>   /* SSE2 — EFB-copy scanline encode (GCN_GX_NO_SIMD knob) */
@@ -4572,6 +4573,12 @@ static void draw_triangle_impl(Tev* t, const OutVtx* v0, const OutVtx* v1, const
     if (miny < s_scissor_top)    miny = s_scissor_top;
     if (maxy > s_scissor_bottom) maxy = s_scissor_bottom;
     if (minx >= maxx || miny >= maxy) return;
+    if (gcn_remix_is_active()) {
+        gcn_remix_draw_accumulate_tri(minx, miny, maxx, maxy,
+                                      v0->screenPosition[2],
+                                      v1->screenPosition[2],
+                                      v2->screenPosition[2]);
+    }
     if (s_debug_pending_index >= 0) {
         GxDebugDraw* d = &s_debug_pending;
         u32 tri_area = (u32)((maxx - minx) * (maxy - miny));
@@ -7688,6 +7695,9 @@ static void gx_raster_draw_impl(const GxCpState* cp, u32 prim, u32 vat,
  * for every early-return path uniformly (see gx_raster_draw_impl's comment). */
 void gx_raster_draw(const GxCpState* cp, u32 prim, u32 vat,
                     const u8* verts, u32 nverts, u32 vstride) {
+    const int remix_on = gcn_remix_is_active() ? 1 : 0;
+    if (remix_on)
+        gcn_remix_draw_begin();
     if (s_draw_stats < 0)
         s_draw_stats = getenv("GCN_GX_STATS") ? 1 : 0;
     /* GCN_GX_PIXEL_STATS: own cached getenv, resolved here (the one entry
@@ -7705,6 +7715,8 @@ void gx_raster_draw(const GxCpState* cp, u32 prim, u32 vat,
     if (!s_draw_stats) {
         gx_raster_draw_impl(cp, prim, vat, verts, nverts, vstride);
         debug_finalize_draw();
+        if (remix_on)
+            gcn_remix_draw_end(cp, s_bp, s_xf, prim, vat, verts, nverts, vstride);
         return;
     }
 
@@ -7712,6 +7724,8 @@ void gx_raster_draw(const GxCpState* cp, u32 prim, u32 vat,
     u64 t0 = gx_host_ticks();
     gx_raster_draw_impl(cp, prim, vat, verts, nverts, vstride);
     debug_finalize_draw();
+    if (remix_on)
+        gcn_remix_draw_end(cp, s_bp, s_xf, prim, vat, verts, nverts, vstride);
     u64 total = gx_host_ticks() - t0;
     u64 tri_delta = s_tsc_tri - tri_before;
     s_tsc_vtx += (total > tri_delta) ? (total - tri_delta) : 0;
@@ -9168,6 +9182,10 @@ void gx_raster_efb_copy(const GxCpState* cp) {
             gcn_gx_memory_written(s_cpu, phys, (u32)(last - phys));
             gcn_gx_xfb_write_end();
             gcn_gx_xfb_hash_publish_done();
+            if (gcn_remix_is_active()) {
+                gcn_remix_on_efb_copy(s_efb_depth, EFB_WIDTH, EFB_HEIGHT,
+                                      left, top, src_w, src_h, s_xf);
+            }
         }
     } else {
         int left = (int)bits(s_bp[0x49], 0, 10);
