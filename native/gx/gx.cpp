@@ -58,6 +58,7 @@ static uint32_t internal_scale=1;
 #include "gx/gx.hpp"
 extern "C" void gcnllr_aurora_retail_reset();
 extern "C" void gcnllr_aurora_retail_fit(float,float);
+extern "C" void gcnllr_aurora_retail_center_layout(bool,uint32_t,float);
 extern "C" void gcnllr_aurora_retail_frame_projection(float,float);
 extern "C" void gcnllr_aurora_retail_overlay(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,float);
 extern "C" void gcnllr_aurora_retail_overlay_split(float,float);
@@ -1521,6 +1522,7 @@ int start(const GcnllrNativeGxConfig* input) {
         },nullptr);
         gcnllr_aurora_retail_reset();gcnllr_aurora_retail_fit(1.f,1.f);
         gcnllr_aurora_retail_frame_projection(0.f,0.f);
+        gcnllr_aurora_retail_center_layout(false,0,1.f);
         retail_texture_ids.clear();aurora::gx::clear_static_texture_cache();
         retail_active=true;
         std::fprintf(stderr,"[native-gx-pipeline] provider=aurora-retail packet_frontend=0 gxcore_state_owner=0\n");
@@ -2248,6 +2250,16 @@ extern "C" GCNLLR_EXPORT int gcnllr_native_gx_depth_points(uint32_t* records,uin
 }
 
 extern "C" void gcnllr_aurora_retail_corner_frame(float);
+extern "C" GCNLLR_EXPORT int gc_wii_native_gx_center_layout(int center,uint32_t vertices,float span) {
+#if GCNLLR_RETAIL_PIPELINE
+    if(!retail_active || !frontend || !flush_commands())return 0;
+    flush_geometry();
+    gcnllr_aurora_retail_center_layout(center!=0,vertices,span);
+    return 1;
+#else
+    (void)center;(void)vertices;(void)span;return 0;
+#endif
+}
 extern "C" GCNLLR_EXPORT int gc_wii_native_gx_corner_frame(float scale) {
 #if GCNLLR_RETAIL_PIPELINE
     if(!(scale>0.f && scale<=1.f) || !retail_active || !frontend || !flush_commands())return 0;

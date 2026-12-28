@@ -13,6 +13,15 @@ static float machine_ui_scale_x=1.f,machine_ui_scale_y=1.f,machine_ui_anchor_x=0
 // Expand the visible clip volume of the full-size scene. Smaller viewports
 // supply textures (shadow maps, etc.) and keep their own coordinates.
 static float machine_fit_x=1.f,machine_fit_y=1.f;
+static bool center_layout=false;
+static u32 border_vertices=0;
+static float border_min_x=1.f;
+extern "C" void gcnllr_aurora_retail_center_layout(bool center,u32 vertices,float span) {
+    center_layout=center;
+    border_vertices=vertices;
+    border_min_x=span>1.f ? 1.f/span : 1.f;
+    machine_raster_dirty=true;
+}
 static float frame_projection_x{},frame_projection_y{},corner_frame_scale=1.f;
 extern "C" void gcnllr_aurora_retail_corner_frame(float scale) {
     corner_frame_scale=scale;machine_raster_dirty=true;
@@ -136,7 +145,7 @@ static bool gcnllr_projection_perspective() {
 }
 // Work in projected coordinates. Layout panes use a local rectangle and
 // an XF transform, while fades often pass the whole rectangle directly.
-enum class FrameRole { Center, Screen, Left, Right, Corner };
+enum class FrameRole { Center, Screen, Left, Right, Corner, Border };
 static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size_t count) {
     constexpr auto center=FrameRole::Center;
     if(!data || !stride || count<4 || count>128 || g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT)return center;
@@ -183,6 +192,19 @@ static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size
     // covers only part of the height (letterboxing and vertical wipes).
     if(left<=-.987f && right>=.987f && (machine_fit_y==1.f || (bottom<=-.987f && top>=.987f)))
         return FrameRole::Screen;
+    // A composite menu can span several draws. Keep its slices, labels
+    // and hit targets in one coordinate system, including the end caps.
+    if(center_layout) {
+        if(!border_vertices)return center;
+        // A caption can split into several glyph runs. Anchor the runs
+        // by their shared baseline origin, never by the first/last glyph.
+        if(g_gxState.currentPnMtx<MaxPnMtx) {
+            float m[3][4];
+            std::memcpy(m,&g_gxState.pnMtx[g_gxState.currentPnMtx].pos,sizeof(m));
+            if(m[1][1]<0.f && std::abs(m[0][3]*machine_projection.m0[0]+machine_projection.m0[3])<.01f)
+                return center;
+        }
+    }
     // Compact side prompts can sit halfway up a vertical edge. Require
     // their full bounds near the margin so middle-screen layouts stay put.
     const bool side=left>.64f || right<-.64f;
@@ -204,6 +226,17 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
     if(full_view) {
         if(machine_screen_source(perspective_input))role=FrameRole::Screen;
         else if(!perspective_input)role=ortho_frame_role(fmt,data,stride,count);
+        // A decorative border may share the world camera. Only extend
+        // its centered, non-depth-writing mesh once its overscan runs out.
+        if(perspective_input && border_vertices && count==border_vertices &&
+           g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT && !(g_gxState.bpRegCache[0x40]&0x10u) &&
+           g_gxState.currentPnMtx<MaxPnMtx) {
+            float m[3][4];
+            std::memcpy(m,&g_gxState.pnMtx[g_gxState.currentPnMtx].pos,sizeof(m));
+            if(m[2][3]<0.f && std::abs(m[0][3])<.001f && std::abs(m[1][3])<.1f &&
+               std::abs(m[0][0]-1.f)<.001f && std::abs(m[1][1]-1.f)<.001f)
+                role=FrameRole::Border;
+        }
         // An indexed frame mesh has its own perspective camera. Cover
         // the viewport without resizing the direct glyphs and crosshair
         // that share its camera. Unspecified cameras retain scene fit.
@@ -266,8 +299,9 @@ static void machine_raster(const u8* data=nullptr,size_t stride=0,GXVtxFmt fmt=G
     const bool fit=full_view && role!=FrameRole::Screen;
     const bool perspective=projection[3][3]==0.f;
     if(fit) {
+        const float sx=role==FrameRole::Border ? std::max(machine_fit_x,border_min_x) : machine_fit_x;
         for(unsigned i=0;i<4;++i)
-            projection[0][i]=machine_fit_x*projection[0][i]+(1.f-machine_fit_x)*anchor*projection[3][i];
+            projection[0][i]=sx*projection[0][i]+(1.f-sx)*anchor*projection[3][i];
         for(float& c:projection[1])c*=machine_fit_y;
     }
     // GX applies the viewport scale before saturating the resulting Z.
