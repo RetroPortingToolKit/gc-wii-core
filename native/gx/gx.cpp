@@ -59,6 +59,16 @@ static uint32_t internal_scale=1;
 extern "C" void gcnllr_aurora_retail_reset();
 extern "C" void gcnllr_aurora_retail_fit(float,float);
 extern "C" void gcnllr_aurora_retail_center_layout(bool,uint32_t,float);
+static GcWiiHudPane hud_panes[32];
+static uint32_t hud_count;
+extern "C" int gcnllr_retail_hud_edge(uint32_t w,uint32_t h,float l,float r,float b,float t) {
+    for(uint32_t i=0;i<hud_count;++i) {
+        const auto& p=hud_panes[i];
+        if(p.width==w && p.height==h && l>=p.left && r<=p.right && b>=p.bottom && t<=p.top)
+            return p.right<=0.f ? -1 : 1;
+    }
+    return 0;
+}
 extern "C" void gcnllr_aurora_retail_frame_projection(float,float);
 extern "C" void gcnllr_aurora_retail_overlay(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,float);
 extern "C" void gcnllr_aurora_retail_overlay_split(float,float);
@@ -1522,6 +1532,7 @@ int start(const GcnllrNativeGxConfig* input) {
         },nullptr);
         gcnllr_aurora_retail_reset();gcnllr_aurora_retail_fit(1.f,1.f);
         gcnllr_aurora_retail_frame_projection(0.f,0.f);
+        hud_count=0;
         gcnllr_aurora_retail_center_layout(false,0,1.f);
         retail_texture_ids.clear();aurora::gx::clear_static_texture_cache();
         retail_active=true;
@@ -2250,6 +2261,23 @@ extern "C" GCNLLR_EXPORT int gcnllr_native_gx_depth_points(uint32_t* records,uin
 }
 
 extern "C" void gcnllr_aurora_retail_corner_frame(float);
+extern "C" GCNLLR_EXPORT int gc_wii_native_gx_hud_anchors(const GcWiiHudPane* panes,uint32_t count) {
+#if GCNLLR_RETAIL_PIPELINE
+    if(count>std::size(hud_panes) || (count && !panes))return 0;
+    for(uint32_t i=0;i<count;++i) {
+        const auto& p=panes[i];
+        if(!p.width || !p.height || !(p.left<p.right && p.bottom<p.top) ||
+           (p.left<0.f && p.right>0.f))return 0;
+    }
+    if(!retail_active || !frontend || !flush_commands())return 0;
+    flush_geometry();
+    if(count)std::copy_n(panes,count,hud_panes);
+    hud_count=count;
+    return 1;
+#else
+    (void)panes;(void)count;return 0;
+#endif
+}
 extern "C" GCNLLR_EXPORT int gc_wii_native_gx_center_layout(int center,uint32_t vertices,float span) {
 #if GCNLLR_RETAIL_PIPELINE
     if(!retail_active || !frontend || !flush_commands())return 0;

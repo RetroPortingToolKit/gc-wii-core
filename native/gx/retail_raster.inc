@@ -155,15 +155,22 @@ static bool gcnllr_projection_perspective() {
 // Work in projected coordinates. Layout panes use a local rectangle and
 // an XF transform, while fades often pass the whole rectangle directly.
 enum class FrameRole { Center, Screen, Left, Right, Corner, Border, Leaf };
+extern "C" int gcnllr_retail_hud_edge(u32,u32,float,float,float,float);
 static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size_t count) {
     constexpr auto center=FrameRole::Center;
-    if(!data || !stride || count<4 || count>128 || g_gxState.vtxDesc[GX_VA_POS]!=GX_DIRECT)return center;
+    if(!data || !stride || count<4 || count>128)return center;
+    // Screen tints can use an indexed position array even when their
+    // texture is just a small swatch. Only inspect four-corner draws.
+    const auto type=g_gxState.vtxDesc[GX_VA_POS];
+    const size_t index_bytes=type==GX_INDEX8?1:type==GX_INDEX16?2:0;
+    if(type!=GX_DIRECT && (!index_bytes || count!=4))return center;
     size_t offset=0;
     for(int a=0;a<GX_VA_POS;++a)offset+=g_gxState.vtxDesc[a]!=GX_NONE;
     const auto& pos=g_gxState.vtxFmts[fmt].attrs[GX_VA_POS];
     const size_t unit=pos.type==GX_F32?4:(pos.type==GX_S16 || pos.type==GX_U16)?2:1;
     const bool xyz=pos.cnt==GX_POS_XYZ;
-    if(offset+unit*(xyz?3:2)>stride)return center;
+    const size_t coords=unit*(xyz?3:2);
+    if(offset+(index_bytes?index_bytes:coords)>stride)return center;
     auto decode=[&](const u8* v) {
         if(unit==4) {
             const u32 bits=u32(v[0])<<24|u32(v[1])<<16|u32(v[2])<<8|u32(v[3]);
@@ -182,6 +189,14 @@ static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size
         float m[3][4];
         std::memcpy(m,&g_gxState.pnMtx[idx].pos,sizeof(m));
         const u8* v=vertex+offset;
+        if(index_bytes) {
+            const auto& array=g_gxState.arrays[GX_VA_POS];
+            const size_t index=index_bytes==1?v[0]:size_t(v[0])*256+v[1];
+            const size_t start=index*array.stride;
+            if(!array.data || array.le || array.stride<coords ||
+               start>array.size || coords>array.size-start)return center;
+            v=reinterpret_cast<const u8*>(array.data)+start;
+        }
         const float x=decode(v),y=decode(v+unit),z=xyz?decode(v+unit*2):0.f;
         auto eye=[&](int a){return m[a][0]*x+m[a][1]*y+m[a][2]*z+m[a][3];};
         const float u=eye(0)*machine_projection.m0[0]+machine_projection.m0[3];
@@ -189,6 +204,11 @@ static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size
         if(!std::isfinite(u) || !std::isfinite(t))return center;
         left=std::min(left,u);right=std::max(right,u);
         bottom=std::min(bottom,t);top=std::max(top,t);
+    }
+    if(index_bytes) {
+        if(left<=-.987f && right>=.987f && bottom<=-.987f && top>=.987f)
+            return FrameRole::Screen;
+        return center;
     }
     // A post-processing pass may build the next texture in one corner
     // of the EFB. Its coordinates and clip rectangle belong to that tile.
@@ -204,7 +224,17 @@ static FrameRole ortho_frame_role(GXVtxFmt fmt,const u8* data,size_t stride,size
     // A composite menu can span several draws. Keep its slices, labels
     // and hit targets in one coordinate system, including the end caps.
     if(center_layout) {
-        if(!border_vertices)return center;
+        if(!border_vertices) {
+            if(machine_fit_x<1.f && (order&0x40u) && right>left && top>bottom &&
+               machine_ui_scale_x==1.f && machine_view_scale==1.f) {
+                const u32 unit=order&7u,bank=(unit&3u)+(unit>=4?0x20u:0u);
+                const u32 img=bp[0x88+bank];
+                const int edge=gcnllr_retail_hud_edge((img&1023)+1,((img>>10)&1023)+1,
+                                                       left,right,bottom,top);
+                if(edge)return edge<0 ? FrameRole::Left : FrameRole::Right;
+            }
+            return center;
+        }
         // A caption can split into several glyph runs. Anchor the runs
         // by their shared baseline origin, never by the first/last glyph.
         if(g_gxState.currentPnMtx<MaxPnMtx) {

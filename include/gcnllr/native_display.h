@@ -19,6 +19,15 @@ typedef const GcWiiNativeDisplayApi* (*GcWiiNativeDisplayGetApi)(uint32_t);
  * scene into the central fraction of the clip volume. (1,1) resets it. */
 typedef int (*GcWiiNativeGxFit)(float horizontal,float vertical);
 
+/* Optional gc_wii_native_gx_hud_anchors extension. Match a complete
+ * orthographic draw inside a clip-space pane, on the named source texture
+ * dimensions. Sign of the pane selects its edge. Zero rules clears it. */
+typedef struct {
+    uint32_t width,height;
+    float left,right,bottom,top;
+} GcWiiHudPane;
+typedef int (*GcWiiNativeHudAnchors)(const GcWiiHudPane*,uint32_t);
+
 /* Independent optional extension for queued, typed scanouts. All calls are
  * made on the graphics owner. A target of zero preserves native presentation.
  * native_ns is the console clock at publication, never a host deadline. */

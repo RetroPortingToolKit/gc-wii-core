@@ -16,7 +16,7 @@ string(REPLACE "${_resident_retain}"
 
 # Independently rasterize the same immutable native job at display resolution.
 # Keep the original EFB/copy/cache/CPU route authoritative at all scales.
-set(_raster_anchor "static void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {")
+set(_raster_anchor "void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,")
 string(FIND "${_gcnllr_common}" "${_raster_anchor}" _raster_offset)
 if(_raster_offset LESS 0)
   message(FATAL_ERROR "Pinned native raster render boundary differs")
@@ -24,6 +24,28 @@ endif()
 string(REPLACE "${_raster_anchor}"
   "#include \"${CMAKE_CURRENT_LIST_DIR}/native_raster.inc\"\n${_raster_anchor}"
   _gcnllr_common "${_gcnllr_common}")
+gcnllr_draw_packet_replace(_gcnllr_common "  TextureHandle resolveTarget;"
+  "  TextureHandle resolveTarget;\n  TextureHandle rasterCopy;")
+gcnllr_draw_packet_replace(_gcnllr_common "  prevPass.resolveFormat = resolveFormat;"
+  "  prevPass.resolveFormat = resolveFormat;\n  record_raster_copy(prevPass);")
+gcnllr_draw_packet_replace(_gcnllr_common "struct CachedBindGroup {"
+  "struct CachedBindGroup {\n  wgpu::BindGroup rasterGroup;")
+gcnllr_draw_packet_replace(_gcnllr_common "    g_cachedBindGroups.clear();"
+  "    g_cachedBindGroups.clear();\n    rasterCopies.clear();")
+gcnllr_draw_packet_replace(_gcnllr_common [=[  const auto id = xxh3_hash(descriptor);
+  std::lock_guard lock{g_bindGroupCacheMutex};]=] [=[  auto id = xxh3_hash(descriptor);
+  auto display=descriptor;
+  std::vector<WGPUBindGroupEntry> storage;
+  const bool paired=raster_bindings(display,storage);
+  if(paired)id=xxh3_hash(display,id);
+  std::lock_guard lock{g_bindGroupCacheMutex};]=])
+gcnllr_draw_packet_replace(_gcnllr_common "    g_cachedBindGroups.emplace(id, CachedBindGroup{"
+  [=[    wgpu::BindGroup raster;
+    if(paired)raster=wgpu::BindGroup::Acquire(wgpuDeviceCreateBindGroup(g_device.Get(),&display));
+    g_cachedBindGroups.emplace(id, CachedBindGroup{
+                                       .rasterGroup = std::move(raster),]=])
+gcnllr_draw_packet_replace(_gcnllr_common "  return it->second.bindGroup;"
+  "  if(machineEncodingScale>1 && it->second.rasterGroup)return it->second.rasterGroup;\n  return it->second.bindGroup;")
 set(_raster_copy "  if (passInfo.captureDepthSnapshot && !frame_interp::encoding_interpolated()) {")
 string(FIND "${_gcnllr_common}" "${_raster_copy}" _raster_offset)
 if(_raster_offset LESS 0)
@@ -40,7 +62,12 @@ string(REPLACE "${_raster_copy}" [=[
     enhanced.copySourceView=machineRasterResolved.view;
     enhanced.copySourceDepthView=machineRasterDepth.view;
     enhanced.targetSize=machineRasterColor.size;
-    enhanced.resolveTarget={};enhanced.captureDepthSnapshot=false;enhanced.observable=true;
+    enhanced.resolveTarget=passInfo.rasterCopy;
+    if(enhanced.resolveTarget) {
+      enhanced.resolveRect.x*=machineRasterScale;enhanced.resolveRect.y*=machineRasterScale;
+      enhanced.resolveRect.width*=machineRasterScale;enhanced.resolveRect.height*=machineRasterScale;
+    }
+    enhanced.captureDepthSnapshot=false;enhanced.observable=true;
     enhanced.machineClearRect.x*=machineRasterScale;enhanced.machineClearRect.y*=machineRasterScale;
     enhanced.machineClearRect.width*=machineRasterScale;enhanced.machineClearRect.height*=machineRasterScale;
     machineEncodingScale=machineRasterScale;
