@@ -80,7 +80,7 @@ typedef struct {
  * An empty manager is the eager/no-owned-record floor: valid accesses succeed
  * without calling either callback. Invalid/overflowing ranges are rejected. */
 GcnResidentMemory* gcn_resident_memory_create(const GcnResidentMemoryConfig*);
-/* Keep short-lived GX query tiles separate from full images. Shares all
+/* Keep short-lived GX query tiles and compact targets separate from full images. Shares all
  * memory observations, overlap checks, page flags and checkpoint state. */
 GcnResidentMemory* gcn_resident_memory_create_gpu(const GcnResidentMemoryConfig*);
 
