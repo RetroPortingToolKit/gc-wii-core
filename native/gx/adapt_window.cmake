@@ -1323,6 +1323,8 @@ gcnllr_draw_packet_replace(_gcnllr_common "static std::optional<size_t> acquire_
   "static std::optional<size_t> acquire_mapped_staging_buffer() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_STAGING); hitch_span.elapsed=&gcnllr::hitch::stagingSlotNs;")
 gcnllr_draw_packet_replace(_gcnllr_common "bool segment_frame() {"
   "bool segment_frame() {\n  gcnllr::hitch::Span hitch_span(GCN_HITCH_SEGMENT_SUBMIT);")
+gcnllr_draw_packet_replace(_gcnllr_common "  render_worker::shutdown();"
+  "  render_worker::enqueue_work(release_readback_pools);\n  render_worker::shutdown();")
 # Insert a point read on the real encoder only. Replays for interpolation
 # must not enqueue additional guest results.
 string(PREPEND _gcnllr_common "#include \"${CMAKE_CURRENT_LIST_DIR}/async_readback.hpp\"\n")
