@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_RETAIL_DRAW_PACKETS)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_LIST_DIR}/retail_fallback_pipeline.inc")
   target_include_directories(aurora_gx PRIVATE "${GXRUNTIME_DIR}/graphics/aurora/lib")

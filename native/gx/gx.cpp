@@ -1158,7 +1158,7 @@ std::string render_adapter;
 GcnllrNativeGxRenderProfile render_profile{};
 int render_path_mode() {
 #if GCNLLR_RETAIL_PIPELINE
-    return GCNLLR_GPU_FRAME_PACKETS ? 1 : 2;
+    return GCNLLR_RETAIL_DRAW_PACKETS ? 1 : 2;
 #else
     return 0;
 #endif

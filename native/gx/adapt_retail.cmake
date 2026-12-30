@@ -8,7 +8,7 @@ if(GCNLLR_RENDER_PIPELINE STREQUAL "retail")
     "${CMAKE_CURRENT_LIST_DIR}/aurora_retail.py"
     "${CMAKE_CURRENT_LIST_DIR}/retail_command.hpp")
   set(_gcnllr_material_args)
-  if(GCNLLR_GPU_FRAME_PACKETS)
+  if(GCNLLR_RETAIL_DRAW_PACKETS)
     list(APPEND _gcnllr_material_args --packet-draw-state --draw-packet-header "${_gcnllr_draw_packet_header}")
   endif()
   set(_gcnllr_retail "${CMAKE_BINARY_DIR}/gcnllr-services/adapted/command_processor.cpp")
@@ -68,7 +68,7 @@ if(GCNLLR_RENDER_PIPELINE STREQUAL "retail")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_LIST_DIR}/aurora_shader.py")
   set(_gcnllr_shader_args)
-  if(GCNLLR_GPU_FRAME_PACKETS)
+  if(GCNLLR_RETAIL_DRAW_PACKETS)
     list(APPEND _gcnllr_shader_args --packet-uniform --packet-shader-cache
       --retail-uniform-matrices "${CMAKE_CURRENT_LIST_DIR}/retail_uniform_matrices.hpp")
   endif()

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Compose AFTER adapt_window/adapt_retail, retaining all existing adaptations.
-if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_RETAIL_DRAW_PACKETS)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_LIST_DIR}/total_fallback.py"
     "${CMAKE_CURRENT_LIST_DIR}/total_fallback.hpp"

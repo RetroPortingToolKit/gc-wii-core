@@ -341,7 +341,7 @@ set_property(TARGET aurora_core PROPERTY SOURCES "${_profiler_sources}")
 
 # Release live-device owners during shutdown, before Windows' loader lock is
 # held by FreeLibrary. The unmodified donor executable never tested DLL unload.
-if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_RETAIL_DRAW_PACKETS)
   include("${CMAKE_CURRENT_LIST_DIR}/retail_draw_packet.cmake")
 endif()
 file(READ "${GXRUNTIME_DIR}/graphics/aurora/lib/gx/gx.cpp" _gcnllr_gx)
@@ -491,7 +491,7 @@ string(REPLACE "${_gcnllr_pipeline_cv}" [=[    const auto waitBegin = gcnllr::hi
       gcnllr::hitch::refusal_counted=true;
     }
 ]=] _gcnllr_pipeline "${_gcnllr_pipeline}")
-if(GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RETAIL_DRAW_PACKETS)
   string(REPLACE "${_gcnllr_hash}" [=[// The machine owns creation and ordered draw recording.
   // Reuse only an exact key that the blocking path has already made ready.
   struct ReadyPipeline {
@@ -1072,7 +1072,7 @@ endif()
 string(REPLACE "${_gcnllr_texture_view_anchor}"
   "  for (const auto& encode : passInfo.machineBeforeDraw) encode(cmd);\n${_gcnllr_texture_view_anchor}"
   _gcnllr_common "${_gcnllr_common}")
-if(GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RETAIL_DRAW_PACKETS)
   set(_gcnllr_uniform_push "Range push_uniform(const uint8_t* data, size_t length) {")
   string(FIND "${_gcnllr_common}" "${_gcnllr_uniform_push}" _gcnllr_uniform_at)
   if(_gcnllr_uniform_at EQUAL -1)
@@ -1271,7 +1271,7 @@ set(_gcnllr_resize_cache [=[void clear_caches() noexcept {
   std::lock_guard lock{g_bindGroupCacheMutex};
   g_cachedBindGroups.clear();
 }]=])
-if(GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RETAIL_DRAW_PACKETS)
   # The packet profile has already added a generation bump to every cache
   # clear. Resize retains these owners; shutdown still clears and bumps.
   string(REPLACE "  g_cachedBindGroups.clear();"
