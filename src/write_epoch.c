@@ -14,10 +14,62 @@ static u64 serial,versions[MAX_PAGES];
 static void* dirty_pages[MAX_PAGES];
 static bool valid_epochs;
 #endif
+#if defined(_WIN32) && defined(GCNLLR_PAGE_BACKED_RAM) && !defined(GCNLLR_WRITE_WATCH)
+typedef struct BankViews {
+    u8* primary;
+    const u8* reader;
+    u8* writer;
+    struct BankViews* next;
+} BankViews;
+static SRWLOCK views_lock=SRWLOCK_INIT;
+static BankViews* views;
+#endif
+const u8* gcn_mem1_read_alias(const u8* ram) {
+#if defined(_WIN32) && defined(GCNLLR_PAGE_BACKED_RAM) && !defined(GCNLLR_WRITE_WATCH)
+    AcquireSRWLockShared(&views_lock);
+    BankViews* v=views;
+    while(v && v->primary!=ram)v=v->next;
+    const u8* result=v?v->reader:NULL;
+    ReleaseSRWLockShared(&views_lock);
+    return result;
+#else
+    (void)ram;return NULL;
+#endif
+}
+u8* gcn_mem1_store_alias(const u8* ram) {
+#if defined(_WIN32) && defined(GCNLLR_PAGE_BACKED_RAM) && !defined(GCNLLR_WRITE_WATCH)
+    AcquireSRWLockShared(&views_lock);
+    BankViews* v=views;
+    while(v && v->primary!=ram)v=v->next;
+    u8* result=v?v->writer:NULL;
+    ReleaseSRWLockShared(&views_lock);
+    return result;
+#else
+    (void)ram;return NULL;
+#endif
+}
 u8* gcn_mem1_alloc(u32 size) {
 #if defined(_WIN32) && defined(GCNLLR_PAGE_BACKED_RAM) && !defined(GCNLLR_WRITE_WATCH)
-    // Explicit host-page backing for owner-thread observation guards. This
-    // does not enable write epochs or change the guest memory geometry.
+    // The ordinary read view stays read-only. The optional store view is
+    // reserved for observed pages with a proven disjoint store span.
+    HANDLE section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,size,NULL);
+    if(section) {
+        u8* primary=MapViewOfFile(section,FILE_MAP_WRITE,0,0,size);
+        const u8* reader=MapViewOfFile(section,FILE_MAP_READ,0,0,size);
+        u8* writer=primary && reader?MapViewOfFile(section,FILE_MAP_WRITE,0,0,size):NULL;
+        CloseHandle(section);
+        BankViews* v=primary && reader?malloc(sizeof *v):NULL;
+        if(v) {
+            v->primary=primary;v->reader=reader;v->writer=writer;
+            AcquireSRWLockExclusive(&views_lock);
+            v->next=views;views=v;
+            ReleaseSRWLockExclusive(&views_lock);
+            return primary;
+        }
+        if(writer)UnmapViewOfFile(writer);
+        if(reader)UnmapViewOfFile(reader);
+        if(primary)UnmapViewOfFile(primary);
+    }
     return VirtualAlloc(NULL,size,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
 #endif
 #if defined(_WIN32) && defined(GCNLLR_WRITE_WATCH)
@@ -37,7 +89,18 @@ u8* gcn_mem1_alloc(u32 size) {
 }
 void gcn_mem1_release(u8* ram) {
 #if defined(_WIN32) && defined(GCNLLR_PAGE_BACKED_RAM) && !defined(GCNLLR_WRITE_WATCH)
-    if(ram)VirtualFree(ram,0,MEM_RELEASE);return;
+    if(!ram)return;
+    AcquireSRWLockExclusive(&views_lock);
+    BankViews** link=&views;
+    while(*link && (*link)->primary!=ram)link=&(*link)->next;
+    BankViews* v=*link;
+    if(v)*link=v->next;
+    ReleaseSRWLockExclusive(&views_lock);
+    if(v) {
+        if(v->writer)UnmapViewOfFile(v->writer);
+        UnmapViewOfFile(v->reader);UnmapViewOfFile(v->primary);free(v);
+    } else VirtualFree(ram,0,MEM_RELEASE);
+    return;
 #endif
 #if defined(_WIN32) && defined(GCNLLR_WRITE_WATCH)
     if (ram && ram==watched_ram) {

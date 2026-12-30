@@ -36,10 +36,16 @@ static bool function_verify_fp_vector(GcnNativeMachine* m) {
  * which the generated body then executes with FP enabled. Any precondition
  * that does not hold leaves the CPU unchanged and the body continues on the
  * interpreter, which takes the same trap. */
-static bool function_fp_unavailable(DrNativeCpu* native,u32 pc) {
+#define GC_WII_TAKEN_FP_TRAP 1
+static bool function_deliver_fp(DrNativeCpu* native,u32 pc,bool taken) {
     GcnNativeMachine* m=native->host;
     CPUState* cpu=m->cpu;
-    if(native->resume || !(cpu->msr&PPC_MSR_RI) || !function_verify_fp_vector(m))return false;
+    /* A checked instruction may already have saved its fault PC and MSR.
+     * Never enter the vector twice or replace the saved fault context. */
+    if(taken && (cpu->exception!=PPC_EXC_FP_UNAVAILABLE || cpu->pc!=FUNCTION_FP_VECTOR ||
+                 cpu->srr0!=pc || (pc&3u) || (cpu->srr1&0x2000u)))return false;
+    if(native->resume || !((taken?cpu->srr1:cpu->msr)&PPC_MSR_RI) ||
+       !function_verify_fp_vector(m))return false;
     const u8* low=function_ram(m,0xc0u,0x18u);
     const u8* slot=function_ram(m,0x3000u+FUNCTION_FP_EXCEPTION*4u,4u);
     if(!low || !slot)return false;
@@ -55,7 +61,7 @@ static bool function_fp_unavailable(DrNativeCpu* native,u32 pc) {
     u8* context=function_ram(m,physical,FUNCTION_OS_CONTEXT_SIZE);
     if(!context)return false;
     const u32 old_pc=cpu->pc,old_msr=cpu->msr,old_srr0=cpu->srr0,old_srr1=cpu->srr1,old_exception=cpu->exception;
-    ppc_take_exception(cpu,PPC_EXC_FP_UNAVAILABLE,FUNCTION_FP_VECTOR,pc,0);
+    if(!taken)ppc_take_exception(cpu,PPC_EXC_FP_UNAVAILABLE,FUNCTION_FP_VECTOR,pc,0);
     if(cpu->pc!=FUNCTION_FP_VECTOR || !image_writing(m,physical,FUNCTION_OS_CONTEXT_SIZE) ||
        !dma_memory_written(m,physical,FUNCTION_OS_CONTEXT_SIZE)) {
         cpu->pc=old_pc;cpu->msr=old_msr;cpu->srr0=old_srr0;cpu->srr1=old_srr1;cpu->exception=old_exception;
@@ -66,6 +72,10 @@ static bool function_fp_unavailable(DrNativeCpu* native,u32 pc) {
     GCN_DEV(dev_exception(m,GCN_EXCEPTION_NATIVE_DELIVERY,FUNCTION_FP_VECTOR,native->gpr[1],native->gpr[3],native->lr));
     function_run_interrupt(native,pc,context_address,handler,FUNCTION_FP_EXCEPTION,true);
     return true;
+}
+
+static bool function_fp_unavailable(DrNativeCpu* native,u32 pc) {
+    return function_deliver_fp(native,pc,false);
 }
 
 static void function_dispatch_vector(DrNativeCpu* native,u32 pc,bool external) {

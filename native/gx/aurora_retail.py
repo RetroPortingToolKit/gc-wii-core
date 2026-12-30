@@ -74,11 +74,14 @@ extern "C" void gcnllr_aurora_retail_reset(){machine_cp_valid.fill(false);machin
 static void handle_cp(u8 addr, u32 value, bool bigEndian) {
   // These fields have one writer in this selected pipeline. Matrix indices
   // can also be written by XF, so deliberately do not cache those here.
-  if(addr==0x50 || addr==0x60 || (addr>=0x70 && addr<=0x97) || addr>=0xa0) {
-    if(machine_cp_valid[addr] && machine_cp[addr]==value)return;
+  const bool cached=addr==0x50 || addr==0x60 || (addr>=0x70 && addr<=0x97) || addr>=0xa0;
+  if(cached && machine_cp_valid[addr] && machine_cp[addr]==value)return;
+  // The general shader decodes the pending vertices from machine_cp.
+  // Publish the next descriptor only after the old batch has consumed it.
+  machine_flush_batch();
+  if(cached) {
     machine_cp[addr]=value;machine_cp_valid[addr]=true;
   }
-  machine_flush_batch();
   if(addr==0x50 || addr==0x60 || (addr>=0x70 && addr<=0x97))machine_invalidate_vertex_plans();''')
     text=once(text,'static void calculate_indexed_array_sizes(GXVtxFmt fmt,',
         'static void calculate_indexed_array_sizes_reference(GXVtxFmt fmt,')

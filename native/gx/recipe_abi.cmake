@@ -5,7 +5,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/recipe_abi_variants.json"
   "${CMAKE_CURRENT_LIST_DIR}/recipe_abi.py")
 set(_recipe_packets OFF)
-if(GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RETAIL_DRAW_PACKETS)
   set(_recipe_packets ON)
 endif()
 set(_recipe_abi_path "${CMAKE_BINARY_DIR}/gcnllr-services/renderer-recipe-abi.json")

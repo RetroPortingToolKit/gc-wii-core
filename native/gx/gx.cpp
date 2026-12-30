@@ -774,6 +774,12 @@ std::shared_ptr<aurora::gfx::TextureRef> owned_texture(uint32_t address,uint32_t
 // A depth query can consist of many one-tile copies. They are distinct
 // immutable resolves, but need only one submission and one mapped buffer.
 // The synchronous producer can defer its submission until observation.
+// Typed output records immutable texture resolves on the same machine
+// thread as their consumers. Preserve command order in that frame, and
+// submit the outstanding copies before any observer requests their bytes.
+static constexpr bool record_texture_copies=GCNLLR_GPU_FRAME_PACKETS ||
+    (GCNLLR_NATIVE_TYPED_OUTPUT && GCNLLR_BATCHED_SUBMISSION &&
+     !GCNLLR_GX_FIFO_WORKER && !GCNLLR_ASYNC_COPIES);
 static constexpr bool group_tiles=GCNLLR_GPU_OWNED_TEXTURES && GCNLLR_BATCHED_SUBMISSION &&
                                   !GCNLLR_GX_FIFO_WORKER && !GCNLLR_ASYNC_COPIES;
 static bool single_tile(const GcnllrNativeGxCopy& c) {
@@ -847,7 +853,7 @@ int materialize_copy(uint64_t token) {
                 ++staged_hits;
             } else if(!retained.staged_tile.empty())bytes=retained.staged_tile;
             else {
-                if(GCNLLR_GPU_FRAME_PACKETS || (group_tiles && single_tile(c)))
+                if(record_texture_copies || (group_tiles && single_tile(c)))
                     gcnllr::gpu_bridge::submit_copies();
 #if GCNLLR_GPU_OWNED_TEXTURES
                 if(group_tiles && single_tile(c))bytes=read_tiles(retained);
@@ -1034,7 +1040,7 @@ void texture_copy(const gxruntime::gxcore::EfbCopyCommand& command,uint32_t stri
         if(streamed_readbacks>=16)retire_streams(true);
 #endif
         const auto capture_begin=Clock::now();
-        const bool defer=GCNLLR_GPU_FRAME_PACKETS || (group_tiles && rows==1 && row_bytes<=64);
+        const bool defer=record_texture_copies || (group_tiles && rows==1 && row_bytes<=64);
         auto texture=aurora::gfx::gxcore::capture_owned_efb_copy(command,!defer);
         owned_copy_capture_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-capture_begin).count(),std::memory_order_relaxed);
         if(defer)gcnllr::gpu_bridge::note_recorded_copy();
@@ -1158,7 +1164,7 @@ std::string render_adapter;
 GcnllrNativeGxRenderProfile render_profile{};
 int render_path_mode() {
 #if GCNLLR_RETAIL_PIPELINE
-    return GCNLLR_GPU_FRAME_PACKETS ? 1 : 2;
+    return GCNLLR_RETAIL_DRAW_PACKETS ? 1 : 2;
 #else
     return 0;
 #endif

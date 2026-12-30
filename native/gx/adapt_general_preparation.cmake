@@ -8,7 +8,7 @@ gcnllr_draw_packet_replace(_gcnllr_pipeline
   "  std::memcpy(write.config.data(), &portable, sizeof(portable));")
 
 # This boundary precedes the loader but follows find_pipeline_impl.
-if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_RETAIL_DRAW_PACKETS)
   gcnllr_draw_packet_replace(_gcnllr_pipeline
     "template <typename PipelineConfig, typename CreateFn>\nstatic size_t load_pipeline_cache_entries"
     "#include \"${CMAKE_CURRENT_LIST_DIR}/general_preparation.inc\"\n\ntemplate <typename PipelineConfig, typename CreateFn>\nstatic size_t load_pipeline_cache_entries")
@@ -33,7 +33,7 @@ gcnllr_draw_packet_replace(_gcnllr_pipeline
 # SDK canonical uber selection remains its own policy. Learned retail general
 # states are always restored, subject to the actual device's capabilities.
 # Only the retail packet renderer inserts that uber skip (adapt_window.cmake).
-if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_RETAIL_DRAW_PACKETS)
   gcnllr_draw_packet_replace(_gcnllr_pipeline
     "      if (ubershader_mode() == 0 && ubershader_of(config) >= 0)"
     "      const bool retailGeneral=[&]{if constexpr(requires{config.vertexLayout;})return config.vertexLayout==1;else return false;}();\n      if (ubershader_mode() == 0 && !retailGeneral && ubershader_of(config) >= 0)")
@@ -42,7 +42,7 @@ gcnllr_draw_packet_replace(_gcnllr_pipeline
   "      // An ubershader pipeline a draw asked for in an earlier run: its shader"
   "      if(config.key.shader.use_dst_alpha && !webgpu::g_dualSourceBlendingSupported)continue;\n      // An ubershader pipeline a draw asked for in an earlier run: its shader")
 
-if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_RETAIL_DRAW_PACKETS)
   set(_old_general [=[      if (gx::retail_general_supported(config)) {
         const auto general = gx::retail_general_config(config);
         find_pipeline_impl(ShaderType::GXCore, general,

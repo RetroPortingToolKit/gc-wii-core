@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <thread>
 
 namespace aurora::gfx {
@@ -27,6 +28,7 @@ struct ReadbackPool {
             (unsigned long long)polls,(unsigned long long)capacity,(unsigned long long)images);
     }
 };
+thread_local std::optional<ReadbackPool> sync_reads;
 struct ReadbackResult {
     std::vector<uint8_t> rgba;
     std::exception_ptr error;
@@ -47,9 +49,7 @@ static std::future<std::vector<uint8_t>> queue_layers(std::vector<wgpu::Texture>
     if(!bgra && format!=wgpu::TextureFormat::RGBA8Unorm && format!=wgpu::TextureFormat::RGBA8UnormSrgb)return {};
     auto result=std::make_shared<ReadbackResult>();
     auto read=[textures=std::move(textures),size,bgra,result]() mutable {
-        // This worker exits (and destroys its TLS) before webgpu::shutdown.
-        // Nothing is retained on the machine/FIFO thread across device teardown.
-        static thread_local ReadbackPool pool;
+        auto& pool=sync_reads?*sync_reads:sync_reads.emplace();
         try {
             const uint32_t stride=(size.width*4u+255u)&~255u;
             const auto layerHeight=size.height;
@@ -393,13 +393,24 @@ private:
     uint64_t queued{},submissions{},maps{},waits{},allocations{},capacity{};
     uint64_t completions{},completion_events{},completion_waits{};
 };
-AsyncPool& async_pool() {static thread_local AsyncPool pool;return pool;}
+thread_local std::optional<AsyncPool> immediate_reads;
+AsyncPool& async_pool() {
+    return immediate_reads?*immediate_reads:immediate_reads.emplace();
+}
 }
 // Keep frame operations separate from immediate transfers. The worker
 // can only start mapping these after the real command buffer is submitted.
 namespace {
 thread_local std::vector<AsyncTransfer> frame_reads;
-thread_local AsyncPool point_pool;
+thread_local std::optional<AsyncPool> point_reads;
+}
+void release_readback_pools() {
+    // Run in queue order while the device and the worker are both alive.
+    // A DLL thread-detach callback is too late to retire GPU resources.
+    frame_reads.clear();
+    point_reads.reset();
+    immediate_reads.reset();
+    sync_reads.reset();
 }
 AsyncReadback make_point_ticket() {return std::make_shared<AsyncReadbackResult>();}
 void stage_point_result(AsyncReadback ticket,wgpu::Buffer source,uint64_t bytes) {
@@ -408,6 +419,7 @@ void stage_point_result(AsyncReadback ticket,wgpu::Buffer source,uint64_t bytes)
 }
 void submit_point_results() {
     if(frame_reads.empty())return;
+    auto& point_pool=point_reads?*point_reads:point_reads.emplace();
     for(auto& request:frame_reads)point_pool.stage(std::move(request));
     frame_reads.clear();
     // Finish these small maps on the worker after releasing the frame.

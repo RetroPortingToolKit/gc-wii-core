@@ -92,6 +92,13 @@ option(GCNLLR_ASYNC_COPIES "Batch GPU readbacks with ordered owner retirement" O
 if(GCNLLR_ASYNC_COPIES AND (NOT GCNLLR_RESIDENT_XFB OR NOT GCNLLR_GX_COOPERATIVE_VI))
   message(FATAL_ERROR "Streamed copies require observed memory and cooperative completion")
 endif()
+option(GCNLLR_GPU_FRAME_PACKETS "Keep owned EFB copies in the consuming frame submission" OFF)
+# Shader preparation and vertex layout do not require a change of EFB owner.
+# The typed output path keeps its own submission and observation contract.
+set(GCNLLR_RETAIL_DRAW_PACKETS ${GCNLLR_GPU_FRAME_PACKETS})
+if(GCNLLR_NATIVE_TYPED_OUTPUT AND GCNLLR_RENDER_PIPELINE STREQUAL "retail")
+  set(GCNLLR_RETAIL_DRAW_PACKETS ON)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/adapt_window.cmake")
 target_include_directories(aurora_gx PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
 include("${CMAKE_CURRENT_LIST_DIR}/adapt_worker_timing.cmake")
@@ -108,7 +115,6 @@ option(GCNLLR_GX_COOPERATIVE_VI "Present completed VI scanout with donor-style r
 option(GCNLLR_COMPOSED_SCANOUT "Keep streamed generations owned for native VI and demand RAM reads" OFF)
 option(GCNLLR_GPU_OWNED_DISPLAY "Present retained display color and encode guest XFB bytes on demand" OFF)
 option(GCNLLR_GPU_OWNED_TEXTURES "Bind EFB copy textures directly until an actual byte observation" OFF)
-option(GCNLLR_GPU_FRAME_PACKETS "Keep owned EFB copies in the consuming frame submission" OFF)
 if(GCNLLR_GPU_FRAME_PACKETS AND NOT GCNLLR_GPU_OWNED_TEXTURES)
   message(FATAL_ERROR "Single frame packets require GPU ownership of display and texture copies")
 endif()
@@ -166,7 +172,7 @@ add_library(gcnllr-native-gx SHARED "${CMAKE_CURRENT_LIST_DIR}/gx.cpp" "${CMAKE_
   "${CMAKE_CURRENT_LIST_DIR}/native_gui_program.cpp")
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_GPU_RESOURCE_EPOCHS=$<BOOL:${GCNLLR_GPU_RESOURCE_EPOCHS}>)
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_SHADER_VALIDATION=$<BOOL:${GCNLLR_DEVELOPMENT}>)
-if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_GPU_FRAME_PACKETS)
+if(GCNLLR_RENDER_PIPELINE STREQUAL "retail" AND GCNLLR_RETAIL_DRAW_PACKETS)
   target_include_directories(gcnllr-native-gx BEFORE PRIVATE "${CMAKE_BINARY_DIR}/gcnllr-services/adapted")
 endif()
 option(GC_WII_NATIVE_J3D "Build native J3D resource/material renderer (experimental consumer binding)" OFF)
@@ -238,6 +244,7 @@ target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_DIRECT_DISPLAY_COPY=$
 target_compile_definitions(gcnllr-native-gx PRIVATE
   GCNLLR_GPU_OWNED_DISPLAY=$<BOOL:${GCNLLR_GPU_OWNED_DISPLAY}>
   GCNLLR_GPU_OWNED_TEXTURES=$<BOOL:${GCNLLR_GPU_OWNED_TEXTURES}>
+  GCNLLR_RETAIL_DRAW_PACKETS=$<BOOL:${GCNLLR_RETAIL_DRAW_PACKETS}>
   GCNLLR_GPU_FRAME_PACKETS=$<BOOL:${GCNLLR_GPU_FRAME_PACKETS}>
   GCNLLR_GX_ONE_COPY=$<BOOL:${GCNLLR_GX_ONE_COPY}>)
 target_compile_definitions(gcnllr-native-gx PRIVATE GCNLLR_GX_FIFO_WORKER=$<BOOL:${GCNLLR_GX_FIFO_WORKER}>
