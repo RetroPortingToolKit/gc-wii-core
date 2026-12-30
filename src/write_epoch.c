@@ -18,6 +18,7 @@ static bool valid_epochs;
 typedef struct BankViews {
     u8* primary;
     const u8* reader;
+    u8* writer;
     struct BankViews* next;
 } BankViews;
 static SRWLOCK views_lock=SRWLOCK_INIT;
@@ -35,22 +36,37 @@ const u8* gcn_mem1_read_alias(const u8* ram) {
     (void)ram;return NULL;
 #endif
 }
+u8* gcn_mem1_store_alias(const u8* ram) {
+#if defined(_WIN32) && defined(GCNLLR_PAGE_BACKED_RAM) && !defined(GCNLLR_WRITE_WATCH)
+    AcquireSRWLockShared(&views_lock);
+    BankViews* v=views;
+    while(v && v->primary!=ram)v=v->next;
+    u8* result=v?v->writer:NULL;
+    ReleaseSRWLockShared(&views_lock);
+    return result;
+#else
+    (void)ram;return NULL;
+#endif
+}
 u8* gcn_mem1_alloc(u32 size) {
 #if defined(_WIN32) && defined(GCNLLR_PAGE_BACKED_RAM) && !defined(GCNLLR_WRITE_WATCH)
-    // Two coherent views of one section. Only the primary accepts stores.
+    // The ordinary read view stays read-only. The optional store view is
+    // reserved for observed pages with a proven disjoint store span.
     HANDLE section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,size,NULL);
     if(section) {
         u8* primary=MapViewOfFile(section,FILE_MAP_WRITE,0,0,size);
         const u8* reader=MapViewOfFile(section,FILE_MAP_READ,0,0,size);
+        u8* writer=primary && reader?MapViewOfFile(section,FILE_MAP_WRITE,0,0,size):NULL;
         CloseHandle(section);
         BankViews* v=primary && reader?malloc(sizeof *v):NULL;
         if(v) {
-            v->primary=primary;v->reader=reader;
+            v->primary=primary;v->reader=reader;v->writer=writer;
             AcquireSRWLockExclusive(&views_lock);
             v->next=views;views=v;
             ReleaseSRWLockExclusive(&views_lock);
             return primary;
         }
+        if(writer)UnmapViewOfFile(writer);
         if(reader)UnmapViewOfFile(reader);
         if(primary)UnmapViewOfFile(primary);
     }
@@ -81,6 +97,7 @@ void gcn_mem1_release(u8* ram) {
     if(v)*link=v->next;
     ReleaseSRWLockExclusive(&views_lock);
     if(v) {
+        if(v->writer)UnmapViewOfFile(v->writer);
         UnmapViewOfFile(v->reader);UnmapViewOfFile(v->primary);free(v);
     } else VirtualFree(ram,0,MEM_RELEASE);
     return;
