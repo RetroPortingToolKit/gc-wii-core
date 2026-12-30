@@ -19,7 +19,7 @@ static const char* const materialize_reasons[]={"partial-publish","eviction","re
 struct GcnResidentMemory {
     GcnResidentMemoryConfig config;
     Record* records;
-    uint32_t image_slots;
+    uint32_t image_slots,tile_start;
     uint32_t* page_refs;
     GcnResidentPageBounds* page_bounds;
     uint8_t* stale_bounds;
@@ -276,7 +276,7 @@ GcnResidentMemory* gcn_resident_memory_create(const GcnResidentMemoryConfig* con
         free(m->pending);free(m);return NULL;
     }
     for(size_t i=0;i<words;i++)atomic_init(m->pending+i,0);
-    m->image_slots=config->capacity;
+    m->image_slots=m->tile_start=config->capacity;
     m->config=*config;m->pages=(uint32_t)pages;m->profile=getenv("GCNLLR_RESIDENT_PROFILE")!=NULL;
     m->first_stale=m->pages;
     memset(config->page_flags,0,m->pages);return m;
@@ -284,14 +284,22 @@ GcnResidentMemory* gcn_resident_memory_create(const GcnResidentMemoryConfig* con
 /* A burst of depth queries can otherwise push the scaled display out of
  * residency before VI uses it. Reserve one page worth of RGBA8/Z24 tiles.
  * Only replacement is partitioned. Both classes always see one address space. */
-enum {GX_TILE_BYTES=64};
+/* Retain compact render targets in a separate bounded pool. Cycling a
+ * texture atlas must not force full-resolution targets back through RAM.
+ * At most 2 MiB of additional packed guest data, before host scaling. */
+enum {GX_TILE_BYTES=64,GX_SMALL_BYTES=16*1024,GX_SMALL_SLOTS=128};
 GcnResidentMemory* gcn_resident_memory_create_gpu(const GcnResidentMemoryConfig* config) {
     if(!config || !config->capacity || config->capacity>GCN_RESIDENT_MAX_RECORDS)return NULL;
     GcnResidentMemoryConfig layout=*config;
     const uint32_t tiles=config->page_size/GX_TILE_BYTES;
     if(tiles<=GCN_RESIDENT_MAX_RECORDS-layout.capacity)layout.capacity+=tiles;
+    const uint32_t tile_count=layout.capacity-config->capacity;
+    if(GX_SMALL_SLOTS<=GCN_RESIDENT_MAX_RECORDS-layout.capacity)layout.capacity+=GX_SMALL_SLOTS;
     GcnResidentMemory* m=gcn_resident_memory_create(&layout);
-    if(m)m->image_slots=config->capacity;
+    if(m) {
+        m->image_slots=config->capacity;
+        m->tile_start=layout.capacity-tile_count;
+    }
     return m;
 }
 static bool publish(GcnResidentMemory* m,uint64_t token,const GcnResidentRows* destination,
@@ -315,8 +323,10 @@ static bool publish(GcnResidentMemory* m,uint64_t token,const GcnResidentRows* d
     }
     /* Covered predecessors stay owned until all fallible work succeeds. If
      * publication fails, their stale RAM must not become accessible. */
-    const bool tile=m->image_slots<m->config.capacity && next.rows==1 && next.row_bytes<=GX_TILE_BYTES;
-    const uint32_t first=tile?m->image_slots:0,limit=tile?m->config.capacity:m->image_slots;
+    const bool tile=m->tile_start<m->config.capacity && next.rows==1 && next.row_bytes<=GX_TILE_BYTES;
+    const bool small=m->image_slots<m->tile_start && (uint64_t)next.rows*next.row_bytes<=GX_SMALL_BYTES;
+    const uint32_t first=tile?m->tile_start:(small?m->image_slots:0);
+    const uint32_t limit=tile?m->config.capacity:(small?m->tile_start:m->image_slots);
     for(uint32_t i=first;i<limit;i++)if(!m->records[i].owned ||
         record_covered(m->records+i,next)) {slot=i;break;}
     if(slot==m->config.capacity) {
