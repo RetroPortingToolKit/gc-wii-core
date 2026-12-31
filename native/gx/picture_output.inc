@@ -6,19 +6,35 @@ static wgpu::Buffer picture_input,picture_readback;
 static uint64_t picture_input_capacity{},picture_readback_capacity{};
 static std::vector<uint32_t> picture_argb,picture_overlay;
 static std::vector<float> picture_depth;
-// Uploads in flight. One comes back when the worker drops its packet, so a
-// steady size allocates nothing. The queue is bounded by Aurora's packets.
-struct PictureUpload {std::unique_ptr<uint32_t[]> pixels;size_t capacity{};};
+// Mapped memory a presented picture is written to. An upload is ready again
+// once the GPU has read it, so a steady size allocates nothing.
+struct PictureUpload {
+    wgpu::Buffer buffer;
+    uint64_t capacity{};
+    std::atomic<bool> ready{};
+};
 static std::vector<std::shared_ptr<PictureUpload>> picture_uploads;
-static std::shared_ptr<PictureUpload> reserve_upload(size_t pixels) {
+static std::shared_ptr<PictureUpload> reserve_upload(uint64_t bytes) {
     std::shared_ptr<PictureUpload> upload;
-    for(const auto& entry:picture_uploads)if(entry.use_count()==1){upload=entry;break;}
-    if(!upload)picture_uploads.push_back(upload=std::make_shared<PictureUpload>());
-    std::atomic_thread_fence(std::memory_order_acquire); // Pairs with the worker's release.
-    if(upload->capacity<pixels) {
-        upload->pixels=std::make_unique_for_overwrite<uint32_t[]>(pixels);upload->capacity=pixels;
+    for(const auto& entry:picture_uploads)
+        if(entry->ready.load(std::memory_order_acquire)){upload=entry;break;}
+    if(!upload) {
+        upload=std::make_shared<PictureUpload>();
+        if(picture_uploads.size()<3)picture_uploads.push_back(upload); // Else for this picture only.
     }
+    if(upload->capacity<bytes) {
+        const wgpu::BufferDescriptor desc{.label="Native picture upload",
+            .usage=wgpu::BufferUsage::MapWrite|wgpu::BufferUsage::CopySrc,.size=bytes,.mappedAtCreation=true};
+        upload->buffer=gpu::g_device.CreateBuffer(&desc);upload->capacity=bytes;
+    }
+    upload->ready.store(false,std::memory_order_relaxed);
     return upload;
+}
+static void recycle_upload(const std::shared_ptr<PictureUpload>& upload) {
+    upload->buffer.MapAsync(wgpu::MapMode::Write,0,upload->capacity,wgpu::CallbackMode::AllowSpontaneous,
+        [upload](wgpu::MapAsyncStatus status,wgpu::StringView) {
+            if(status==wgpu::MapAsyncStatus::Success)upload->ready.store(true,std::memory_order_release);
+        });
 }
 
 void set_picture_capture(bool enabled) {
@@ -181,25 +197,31 @@ bool present_picture(const uint32_t* argb,uint32_t width,uint32_t height,uint32_
         const wgpu::SamplerDescriptor sampler{.magFilter=wgpu::FilterMode::Linear,.minFilter=wgpu::FilterMode::Linear};
         next->sampler=gpu::g_device.CreateSampler(&sampler);picture_target=std::move(next);
     }
-    const auto rgba=reserve_upload(size_t(width)*height);
+    const uint32_t pitch=(width*4+255)&~255u;
+    const auto upload=reserve_upload(uint64_t(pitch)*height);
+    auto* rgba=static_cast<uint32_t*>(upload->buffer.GetMappedRange(0,uint64_t(pitch)*height));
+    if(!rgba)throw std::runtime_error("Native picture upload is not mapped");
     const uint32_t shift=idle_dimming?2:0,keep=idle_dimming?0x3f3f3fu:0xffffffu;
     for(uint32_t y=0;y<height;y++) {
-        const auto* from=argb+size_t(y)*stride;auto* to=rgba->pixels.get()+size_t(y)*width;
+        const auto* from=argb+size_t(y)*stride;auto* to=rgba+size_t(y)*(pitch/4);
         for(uint32_t x=0;x<width;x++) {
             const uint32_t p=(from[x]>>shift)&keep;
             to[x]=0xff000000u|(p&0xff00u)|((p&0xffu)<<16)|(p>>16);
         }
     }
     ++scanout_frames;
-    gfx::machine_encode_tail([target=picture_target,rgba](wgpu::CommandEncoder&) {
+    gfx::machine_encode_tail([target=picture_target,upload,pitch](wgpu::CommandEncoder& encoder) {
         try {
+            upload->buffer.Unmap();
+            const wgpu::TexelCopyBufferInfo from{.layout={.bytesPerRow=pitch,.rowsPerImage=target->size.height},.buffer=upload->buffer};
             const wgpu::TexelCopyTextureInfo to{.texture=target->texture};
-            const wgpu::TexelCopyBufferLayout layout{.bytesPerRow=target->size.width*4,.rowsPerImage=target->size.height};
-            gpu::g_queue.WriteTexture(&to,rgba->pixels.get(),size_t(target->size.width)*target->size.height*4,&layout,&target->size);
+            encoder.CopyBufferToTexture(&from,&to,&target->size);
         }catch(...) {record_submission_error();}
     });
     picture_shown=picture_target;
     queue_typed_display(picture_target);
+    // The frame above has been submitted when this runs.
+    worker::enqueue_work([upload] {recycle_upload(upload);});
     return continue_after_scanout();
 }
 static void release_picture() {
