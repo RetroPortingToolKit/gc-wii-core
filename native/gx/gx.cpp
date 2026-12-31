@@ -1943,11 +1943,20 @@ int picture_read(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t he
     if(!initialized || failed.load())return 0;
     try{return gcnllr::gpu_bridge::read_picture(address,yuy2,width,height,stride,out);}catch(const std::exception& e){fail(e.what());return 0;}
 }
+int picture_begin_read(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride) {
+    if(!initialized || failed.load())return 0;
+    try{return gcnllr::gpu_bridge::begin_picture_read(address,yuy2,width,height,stride);}catch(const std::exception& e){fail(e.what());return 0;}
+}
+int picture_finish_read(uint32_t wait,GcWiiNativePicture* out) {
+    if(!initialized || failed.load())return -1;
+    try{return gcnllr::gpu_bridge::finish_picture_read(wait!=0,out);}catch(const std::exception& e){fail(e.what());return -1;}
+}
 int picture_present(const uint32_t* argb,uint32_t width,uint32_t height,uint32_t stride) {
     if(!initialized || failed.load() || !argb || stride<width || !gcnllr::gpu_bridge::picture_fits(width,height))return 0;
     return present_impl(nullptr,width,height,stride,{},{},argb);
 }
-const GcWiiNativePictureApi picture_api={GC_WII_NATIVE_PICTURE_ABI,picture_capture,picture_read,picture_present};
+const GcWiiNativePictureApi picture_api={GC_WII_NATIVE_PICTURE_ABI,picture_capture,picture_read,picture_present,
+    picture_begin_read,picture_finish_read};
 }
 extern "C" GCNLLR_EXPORT const GcWiiNativePictureApi* gc_wii_native_picture_get_api(uint32_t abi) {
     return abi==GC_WII_NATIVE_PICTURE_ABI?&picture_api:nullptr;

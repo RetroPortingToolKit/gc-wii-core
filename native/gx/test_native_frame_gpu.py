@@ -13,6 +13,7 @@ import os
 import re
 from pathlib import Path
 import struct
+import time
 
 from test_memory_gpu import Api, Config, BP, WRITE, EPOCH, RESOLVE, LOCATE, Range
 from test_native_render_gpu import Vertex, Mesh, Draw, NativeApi
@@ -73,7 +74,9 @@ class Picture(c.Structure):
 class PictureApi(c.Structure):
     _fields_=[('abi',c.c_uint32),('capture',c.CFUNCTYPE(c.c_int,c.c_uint32)),
         ('read',c.CFUNCTYPE(c.c_int,c.c_uint32,c.POINTER(c.c_uint8),c.c_uint32,c.c_uint32,c.c_uint32,c.POINTER(Picture))),
-        ('present',c.CFUNCTYPE(c.c_int,c.POINTER(c.c_uint32),c.c_uint32,c.c_uint32,c.c_uint32))]
+        ('present',c.CFUNCTYPE(c.c_int,c.POINTER(c.c_uint32),c.c_uint32,c.c_uint32,c.c_uint32)),
+        ('begin_read',c.CFUNCTYPE(c.c_int,c.c_uint32,c.POINTER(c.c_uint8),c.c_uint32,c.c_uint32,c.c_uint32)),
+        ('finish_read',c.CFUNCTYPE(c.c_int,c.c_uint32,c.POINTER(Picture)))]
 
 
 class ResolutionApi(c.Structure):
@@ -100,8 +103,8 @@ RETIRE=c.CFUNCTYPE(c.c_int,c.c_void_p,c.c_uint64)
 def check_picture(dll,scale,ram,frame,render,gx,clear,status,checks):
     dll.gc_wii_native_picture_get_api.argtypes=[c.c_uint32]
     dll.gc_wii_native_picture_get_api.restype=c.POINTER(PictureApi)
-    assert not dll.gc_wii_native_picture_get_api(2),'Unknown native picture ABI accepted'
-    api=dll.gc_wii_native_picture_get_api(1).contents
+    assert not dll.gc_wii_native_picture_get_api(1),'Unknown native picture ABI accepted'
+    api=dll.gc_wii_native_picture_get_api(2).contents
     presentation=dll.gc_wii_native_presentation_get_api(2).contents
     present=c.CFUNCTYPE(c.c_int,c.POINTER(c.c_uint8),c.c_uint32,c.c_uint32,c.c_uint32)(gx.present)
     width,height,stride,copies=64,16,128,0
@@ -180,6 +183,36 @@ def check_picture(dll,scale,ram,frame,render,gx,clear,status,checks):
     assert picture.flags==1 and overlay is None and abs(depth[5]-.1)<1e-4
     clear(0,0,width,height,(0,0,80));quad(10,14,-.5,(1,1,1),False);picture,_,depth,overlay=shoot(0x90020000)
     assert not picture.flags and depth is None and overlay is None,'2D picture reported a scene'
+    # In two steps: later draws, copies, presents and changed bytes are not in it.
+    def planes(p):
+        n=p.width*p.height
+        return p.width,p.height,p.flags,p.argb[:n],p.depth[:n] if p.depth else None,p.overlay[:n] if p.overlay else None
+    late=Picture();assert api.finish_read(1,c.byref(late))==-1 and not status().error
+    scene();quad(10,14,-.5,(1,1,1),False);shoot(0x90020000,margin=True)
+    source=c.cast(c.addressof(ram)+0x20000,c.POINTER(c.c_uint8))
+    assert api.read(0x90020000,source,width,height,stride,c.byref(late));want=planes(late);assert want[2]==1 and want[4] and want[5]
+    for other in (False,True):
+        assert api.begin_read(0x90020000,source,width,height,stride)
+        kept=bytes(ram[0x20000:0x20000+stride*height])
+        clear(0,0,width,height,(80,0,0));quad(0,20,-2,(0,1,0),True)
+        ram[0x20000]^=1
+        if other:
+            pixels=(c.c_uint32*(99*55))(*range(99*55));assert api.present(pixels,99,55,99),status().error.decode()
+        deadline=time.monotonic()+5;got=0
+        while not got and time.monotonic()<deadline:got=api.finish_read(0,c.byref(late))
+        assert got==1,'A begun read never finished'
+        assert planes(late)==want,'A begun read changed with what came after it'
+        assert api.finish_read(0,c.byref(late))==-1
+        ram[0x20000:0x20000+len(kept)]=kept
+    # Another read gives up the one before.
+    assert api.begin_read(0x90020000,source,width,height,stride) and api.begin_read(0x90020000,source,width,height,stride)
+    assert api.finish_read(1,c.byref(late))==1 and planes(late)[3]==want[3] and api.finish_read(1,c.byref(late))==-1
+    assert api.begin_read(0x90020000,source,width,height,stride)
+    assert api.read(0x90020000,source,width,height,stride,c.byref(late)) and planes(late)[3]==want[3]
+    assert api.finish_read(1,c.byref(late))==-1 and not status().error
+    assert api.begin_read(0x90020000,source,width,height,stride) and api.capture(0) and api.finish_read(1,c.byref(late))==-1
+    assert api.capture(1)
+    checks.append('a read in two steps equals read(), whatever is drawn or presented in between')
     # Changed bytes, or the bytes of another address, own no depth.
     scene();shoot(0x90020000)
     source=c.cast(c.addressof(ram)+0x20000,c.POINTER(c.c_uint8));picture=Picture()

@@ -10,11 +10,11 @@ extern "C" {
  * shown, and present another picture in its place. Host presentation only.
  * EFB, XFB bytes, guest timing and peeks are never changed. All calls are made
  * on the graphics owner. Absent unless typed output is presented queued. */
-#define GC_WII_NATIVE_PICTURE_ABI 1u
+#define GC_WII_NATIVE_PICTURE_ABI 2u
 /* A draw with a perspective projection is part of the picture. Without this
  * flag there is no 3D in it: a menu, a movie, or bytes the CPU wrote. */
 #define GC_WII_NATIVE_PICTURE_SCENE 1u
-/* Borrowed until the next read, set_capture(0) or stop. All planes are packed,
+/* Borrowed until the next read or finish_read, set_capture(0) or stop. All planes are packed,
  * top row first, width by height. */
 typedef struct {
     uint32_t width,height;
@@ -47,6 +47,14 @@ typedef struct {
      * interpolation. 0xXXRRGGBB, any size the GPU can hold; stride in pixels.
      * The pixels are copied. A refused size has no effect. */
     int (*present)(const uint32_t* argb,uint32_t width,uint32_t height,uint32_t stride);
+    /* read() in two steps, so that the caller need not wait for the GPU. The
+     * picture is fixed by begin_read, which copies the bytes; presents and
+     * draws may follow before finish_read. One at a time: another begin_read
+     * or read gives up the one before. */
+    int (*begin_read)(uint32_t xfb_address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride);
+    /* 1 with the picture, 0 when it is not there yet (never with wait), and -1
+     * when the renderer has failed or no read was begun. */
+    int (*finish_read)(uint32_t wait,GcWiiNativePicture* picture);
 } GcWiiNativePictureApi;
 typedef const GcWiiNativePictureApi* (*GcWiiNativePictureGetApi)(uint32_t);
 #ifdef __cplusplus

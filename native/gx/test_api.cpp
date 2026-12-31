@@ -35,9 +35,10 @@ int main() {
         bool(gc_wii_native_presentation_get_api(GC_WII_NATIVE_PRESENTATION_ABI)) != bool(TEST_NATIVE_TYPED_OUTPUT)) return 7;
 #if TEST_NATIVE_PICTURE
     const auto* picture = gc_wii_native_picture_get_api(GC_WII_NATIVE_PICTURE_ABI);
-    if (gc_wii_native_picture_get_api(2u) || !picture || picture->abi != GC_WII_NATIVE_PICTURE_ABI ||
+    if (gc_wii_native_picture_get_api(1u) || !picture || picture->abi != GC_WII_NATIVE_PICTURE_ABI ||
         picture->set_capture(1u) || picture->read(0u, nullptr, 0u, 0u, 0u, nullptr) ||
-        picture->present(nullptr, 0u, 0u, 0u)) return 8;
+        picture->present(nullptr, 0u, 0u, 0u) || picture->begin_read(0u, nullptr, 0u, 0u, 0u) ||
+        picture->finish_read(0u, nullptr) != -1) return 8;
 #endif
     std::puts("Native GX ABI rejects old meanings and keeps distinct owner capabilities");
     return 0;

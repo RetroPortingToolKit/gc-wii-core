@@ -6,6 +6,17 @@ static wgpu::Buffer picture_input,picture_readback;
 static uint64_t picture_input_capacity{},picture_readback_capacity{};
 static std::vector<uint32_t> picture_argb,picture_overlay;
 static std::vector<float> picture_depth;
+// A picture on its way from the GPU. The buffer is reused by the next one.
+struct PictureRead {
+    wgpu::Buffer buffer;
+    wgpu::Future future{};
+    const uint8_t* bytes{};
+    std::exception_ptr error;
+    std::atomic<bool> done{};
+    std::shared_ptr<const PresentationFrame> frame,owner;
+    uint32_t width{},columns{},lines{},pitch{};
+};
+static std::shared_ptr<PictureRead> picture_pending;
 // Mapped memory a presented picture is written to. An upload is ready again
 // once the GPU has read it, so a steady size allocates nothing.
 struct PictureUpload {
@@ -37,6 +48,12 @@ static void recycle_upload(const std::shared_ptr<PictureUpload>& upload) {
         });
 }
 
+// The next read gets a buffer of its own: this one may still be written.
+static void drop_picture_read() {
+    if(!picture_pending)return;
+    picture_pending.reset();
+    worker::enqueue_work([] {picture_readback={};picture_readback_capacity=0;});
+}
 void set_picture_capture(bool enabled) {
     if(picture_capture==enabled)return;
     picture_capture=enabled;gfx::machine_picture_capture(enabled);
@@ -48,6 +65,7 @@ void set_picture_capture(bool enabled) {
     }
     picture_buffers={};picture_scene.reset();
     picture_argb={};picture_overlay={};picture_depth={};picture_uploads.clear();
+    drop_picture_read();
     worker::synchronize();picture_readback={};picture_readback_capacity=0;
 }
 // A copy with vertical scaling reaches RAM with repeated or dropped rows. It is
@@ -75,9 +93,10 @@ static wgpu::Buffer& reserve_picture(wgpu::Buffer& buffer,uint64_t& capacity,uin
     }
     return buffer;
 }
-bool read_picture(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride,GcWiiNativePicture* out) {
-    if(!yuy2 || !out || !width || !height || width>640 || height>576 || (width&1) || stride<width*2)return false;
+bool begin_picture_read(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride) {
+    if(!yuy2 || !width || !height || width>640 || height>576 || (width&1) || stride<width*2)return false;
     address&=0x1fffffffu;
+    drop_picture_read();
     validate_submission();submit_copies();
     const auto frame=matching_presentation(address,yuy2,width,height,stride);
     const auto owner=frame?frame:scaled_presentation(address,yuy2,width,height,stride);
@@ -102,8 +121,9 @@ bool read_picture(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t h
     const uint64_t extra=layers?uint64_t(layers->columns)*layers->lines*4:0;
     std::vector<uint8_t> input(size_t(width)*height*2);
     for(uint32_t y=0;y<height;y++)std::memcpy(input.data()+size_t(y)*width*2,yuy2+size_t(y)*stride,width*2);
-    struct Result {const uint8_t* bytes{};wgpu::Buffer buffer;std::exception_ptr error;bool done{};};
-    auto result=std::make_shared<Result>();
+    auto result=std::make_shared<PictureRead>();
+    result->frame=frame;result->owner=layers?owner:nullptr;
+    result->width=width;result->columns=columns;result->lines=lines;result->pitch=pitch;
     worker::enqueue_work([=,input=std::move(input),pixels=presentation_pixels,pipeline=presentation_pipeline] {
       try {
         const auto& source=reserve_picture(picture_input,picture_input_capacity,input.size(),
@@ -119,24 +139,44 @@ bool read_picture(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t h
         encoder.CopyTextureToBuffer(&from,&to,&picture.size);
         if(extra)encoder.CopyBufferToBuffer(*layers->storage,0,result->buffer,color,extra);
         const auto commands=encoder.Finish();gpu::g_queue.Submit(1,&commands);
-        const auto future=result->buffer.MapAsync(wgpu::MapMode::Read,0,color+extra,wgpu::CallbackMode::WaitAnyOnly,
+        result->future=result->buffer.MapAsync(wgpu::MapMode::Read,0,color+extra,wgpu::CallbackMode::AllowSpontaneous,
             [result,total=color+extra](wgpu::MapAsyncStatus status,wgpu::StringView) {
                 if(status==wgpu::MapAsyncStatus::Success)
                     result->bytes=static_cast<const uint8_t*>(result->buffer.GetConstMappedRange(0,total));
-                result->done=true;
+                result->done.store(true,std::memory_order_release);
             });
-        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-        gpu::g_instance.WaitAny(future,5000000000ull);
-        while(!result->done && std::chrono::steady_clock::now()<deadline) {
-            gpu::g_instance.WaitAny(future,0);
-            if(!result->done)std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
-        if(!result->bytes) {picture_readback={};picture_readback_capacity=0;}
-      }catch(...) {result->error=std::current_exception();picture_readback={};picture_readback_capacity=0;}
+      }catch(...) {
+        result->error=std::current_exception();picture_readback={};picture_readback_capacity=0;
+        result->done.store(true,std::memory_order_release);
+      }
     });
-    worker::synchronize();validate_submission();
+    picture_pending=std::move(result);
+    return true;
+}
+int finish_picture_read(bool wait,GcWiiNativePicture* out) {
+    const auto result=picture_pending;
+    if(!result || !out)return -1;
+    if(!result->done.load(std::memory_order_acquire)) {
+        if(!wait)return 0;
+        worker::enqueue_work([result] {
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while(!result->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now()<deadline) {
+                gpu::g_instance.WaitAny(result->future,100000000ull);
+                if(!result->done.load(std::memory_order_acquire))std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        });
+        worker::synchronize();
+    }
+    validate_submission();
     if(result->error)std::rethrow_exception(result->error);
-    if(!result->bytes)throw std::runtime_error("Native picture readback failed");
+    if(!result->done.load(std::memory_order_acquire) || !result->bytes) {
+        drop_picture_read();throw std::runtime_error("Native picture readback failed");
+    }
+    picture_pending.reset();
+    const auto& frame=result->frame;
+    const auto* layers=result->owner?result->owner->layers.get():nullptr;
+    const uint32_t width=result->width,columns=result->columns,lines=result->lines,pitch=result->pitch;
+    const uint64_t color=uint64_t(pitch)*lines;
     const size_t count=size_t(columns)*lines;
     picture_argb.resize(count);
     for(uint32_t y=0;y<lines;y++) {
@@ -176,7 +216,10 @@ bool read_picture(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t h
     worker::enqueue_work([result] {result->buffer.Unmap();});
     *out={columns,lines,scene?GC_WII_NATIVE_PICTURE_SCENE:0u,picture_argb.data(),
         scene?picture_depth.data():nullptr,overlay?picture_overlay.data():nullptr};
-    return true;
+    return 1;
+}
+bool read_picture(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride,GcWiiNativePicture* out) {
+    return out && begin_picture_read(address,yuy2,width,height,stride) && finish_picture_read(true,out)==1;
 }
 bool picture_fits(uint32_t width,uint32_t height) {
     wgpu::Limits limits{};gpu::g_device.GetLimits(&limits);
@@ -225,7 +268,16 @@ bool present_picture(const uint32_t* argb,uint32_t width,uint32_t height,uint32_
     return continue_after_scanout();
 }
 static void release_picture() {
+    // Aurora destroys its own mapped buffers next, which must not meet a
+    // completion of the work above: let the GPU finish it first.
+    if(picture_target)worker::enqueue_work([] {
+        const auto idle=gpu::g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
+            [](wgpu::QueueWorkDoneStatus,wgpu::StringView) {});
+        gpu::g_instance.WaitAny(idle,5000000000ull);
+    });
+    worker::synchronize();
     picture_capture=false;gfx::machine_picture_capture(false);
+    picture_pending.reset();
     picture_buffers={};picture_scene.reset();picture_depth_pipeline={};picture_overlay_pipeline={};
     picture_stock={};picture_target.reset();picture_shown.reset();
     picture_input={};picture_input_capacity=0;picture_readback={};picture_readback_capacity=0;
