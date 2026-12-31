@@ -6,6 +6,20 @@ static wgpu::Buffer picture_input,picture_readback;
 static uint64_t picture_input_capacity{},picture_readback_capacity{};
 static std::vector<uint32_t> picture_argb,picture_overlay;
 static std::vector<float> picture_depth;
+// Uploads in flight. One comes back when the worker drops its packet, so a
+// steady size allocates nothing. The queue is bounded by Aurora's packets.
+struct PictureUpload {std::unique_ptr<uint32_t[]> pixels;size_t capacity{};};
+static std::vector<std::shared_ptr<PictureUpload>> picture_uploads;
+static std::shared_ptr<PictureUpload> reserve_upload(size_t pixels) {
+    std::shared_ptr<PictureUpload> upload;
+    for(const auto& entry:picture_uploads)if(entry.use_count()==1){upload=entry;break;}
+    if(!upload)picture_uploads.push_back(upload=std::make_shared<PictureUpload>());
+    std::atomic_thread_fence(std::memory_order_acquire); // Pairs with the worker's release.
+    if(upload->capacity<pixels) {
+        upload->pixels=std::make_unique_for_overwrite<uint32_t[]>(pixels);upload->capacity=pixels;
+    }
+    return upload;
+}
 
 void set_picture_capture(bool enabled) {
     if(picture_capture==enabled)return;
@@ -17,7 +31,7 @@ void set_picture_capture(bool enabled) {
         plain->layers.reset();entry.frame=std::move(plain);
     }
     picture_buffers={};picture_scene.reset();
-    picture_argb={};picture_overlay={};picture_depth={};
+    picture_argb={};picture_overlay={};picture_depth={};picture_uploads.clear();
     worker::synchronize();picture_readback={};picture_readback_capacity=0;
 }
 // A copy with vertical scaling reaches RAM with repeated or dropped rows. It is
@@ -167,21 +181,21 @@ bool present_picture(const uint32_t* argb,uint32_t width,uint32_t height,uint32_
         const wgpu::SamplerDescriptor sampler{.magFilter=wgpu::FilterMode::Linear,.minFilter=wgpu::FilterMode::Linear};
         next->sampler=gpu::g_device.CreateSampler(&sampler);picture_target=std::move(next);
     }
-    std::vector<uint32_t> rgba(size_t(width)*height);
+    const auto rgba=reserve_upload(size_t(width)*height);
     const uint32_t shift=idle_dimming?2:0,keep=idle_dimming?0x3f3f3fu:0xffffffu;
     for(uint32_t y=0;y<height;y++) {
-        const auto* from=argb+size_t(y)*stride;auto* to=rgba.data()+size_t(y)*width;
+        const auto* from=argb+size_t(y)*stride;auto* to=rgba->pixels.get()+size_t(y)*width;
         for(uint32_t x=0;x<width;x++) {
             const uint32_t p=(from[x]>>shift)&keep;
             to[x]=0xff000000u|(p&0xff00u)|((p&0xffu)<<16)|(p>>16);
         }
     }
     ++scanout_frames;
-    gfx::machine_encode_tail([target=picture_target,rgba=std::move(rgba)](wgpu::CommandEncoder&) {
+    gfx::machine_encode_tail([target=picture_target,rgba](wgpu::CommandEncoder&) {
         try {
             const wgpu::TexelCopyTextureInfo to{.texture=target->texture};
             const wgpu::TexelCopyBufferLayout layout{.bytesPerRow=target->size.width*4,.rowsPerImage=target->size.height};
-            gpu::g_queue.WriteTexture(&to,rgba.data(),rgba.size()*4,&layout,&target->size);
+            gpu::g_queue.WriteTexture(&to,rgba->pixels.get(),size_t(target->size.width)*target->size.height*4,&layout,&target->size);
         }catch(...) {record_submission_error();}
     });
     picture_shown=picture_target;
@@ -193,5 +207,5 @@ static void release_picture() {
     picture_buffers={};picture_scene.reset();picture_depth_pipeline={};picture_overlay_pipeline={};
     picture_stock={};picture_target.reset();picture_shown.reset();
     picture_input={};picture_input_capacity=0;picture_readback={};picture_readback_capacity=0;
-    picture_argb={};picture_overlay={};picture_depth={};
+    picture_argb={};picture_overlay={};picture_depth={};picture_uploads.clear();
 }

@@ -20,8 +20,9 @@ typedef struct {
     uint32_t width,height;
     uint32_t flags;
     /* 0xffRRGGBB: exactly what present() would show for these bytes, with title
-     * margins and the high-resolution raster. Idle dimming is not applied. */
-    const uint32_t* argb;
+     * margins and the high-resolution raster. Idle dimming is not applied.
+     * The caller may change these pixels in place. */
+    uint32_t* argb;
     /* Distance from the eye between the near (0) and far (1) plane, from the
      * EFB depth as it was at the display copy, before its clear. It follows
      * the projection most perspective draws of the picture used; for a
