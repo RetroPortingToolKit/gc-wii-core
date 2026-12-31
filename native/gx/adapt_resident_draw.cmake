@@ -34,6 +34,8 @@ string(REGEX REPLACE "  };[ \t\r\n]*$" "}\n\n" _resident_resolver "${_resident_r
 string(REPLACE "${_resident_lambda}" "" _gcnllr_draw "${_gcnllr_draw}")
 string(REPLACE "if (last != nullptr && uberPipeline == 0" "if (last != nullptr && !last->resident && uberPipeline == 0"
   _gcnllr_draw "${_gcnllr_draw}")
+gcnllr_draw_packet_replace(_gcnllr_draw "  set_next_draw_flat(plan.constants.projection[3][3] == 1.f);"
+  "  set_next_draw_flat(plan.constants.projection[3][3] == 1.f);\n  machine_next_draw_depth(plan.constants.projection[2][2], plan.constants.projection[2][3]);")
 set(_resident_submit "bool submit_draw_plan(const gxc::DrawPlan& plan) {")
 string(REPLACE "${_resident_submit}"
   "${_resident_resolver}\n#include \"${CMAKE_CURRENT_LIST_DIR}/resident_draw.inc\"\n${_resident_submit}"

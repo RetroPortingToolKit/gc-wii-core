@@ -202,6 +202,7 @@ if(BUILD_TESTING)
   target_include_directories(test_native_gx_api PRIVATE "${GC_WII_GX_ROOT}/include")
   target_link_libraries(test_native_gx_api PRIVATE gcnllr-native-gx)
   target_compile_definitions(test_native_gx_api PRIVATE TEST_NATIVE_TYPED_OUTPUT=$<BOOL:${GCNLLR_NATIVE_TYPED_OUTPUT}>)
+  target_compile_definitions(test_native_gx_api PRIVATE TEST_NATIVE_PICTURE=$<AND:$<BOOL:${GCNLLR_NATIVE_TYPED_OUTPUT}>,$<OR:$<STREQUAL:${GCNLLR_GX_SUBMISSION},queued>,$<STREQUAL:${GCNLLR_NATIVE_OUTPUT_SUBMISSION},queued>>>)
   add_test(NAME native_gx_capability_abi_contract COMMAND test_native_gx_api)
   set_tests_properties(native_gx_capability_abi_contract PROPERTIES ENVIRONMENT_MODIFICATION
     "PATH=path_list_prepend:$<TARGET_FILE_DIR:gcnllr-native-gx>")

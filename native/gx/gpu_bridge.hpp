@@ -7,6 +7,7 @@ namespace gcnllr { void draw_mouse_settings(); }
 #include <memory>
 #include <vector>
 #include <gcnllr/native_presentation.h>
+#include <gcnllr/native_picture.h>
 namespace gxruntime::gxcore { struct EfbCopyCommand; }
 namespace aurora::gfx { struct TextureRef; namespace gxcore {struct OwnedTexture;} }
 struct GXTlutObj_;
@@ -28,6 +29,14 @@ bool set_filtered_presentation_frame(uint32_t,const GcWiiNativePresentationFrame
 void select_presentation_source(uint32_t);
 bool presentation_matches_copy(uint32_t);
 bool read_presentation(uint8_t*,uint32_t,uint32_t*,uint32_t*);
+// Optional native picture extension. Capture is off by default.
+void set_picture_capture(bool enabled);
+bool read_picture(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride,GcWiiNativePicture*);
+bool begin_picture_read(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride);
+// 1 with the picture, 0 when not there yet, -1 when none was begun.
+int finish_picture_read(bool wait,GcWiiNativePicture*);
+bool picture_fits(uint32_t width,uint32_t height);
+bool present_picture(const uint32_t* argb,uint32_t width,uint32_t height,uint32_t stride);
 bool settle_framebuffer();
 bool set_internal_scale(uint32_t);
 bool raster_size(uint32_t*,uint32_t*);

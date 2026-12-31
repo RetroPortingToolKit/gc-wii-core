@@ -13,6 +13,7 @@ import os
 import re
 from pathlib import Path
 import struct
+import time
 
 from test_memory_gpu import Api, Config, BP, WRITE, EPOCH, RESOLVE, LOCATE, Range
 from test_native_render_gpu import Vertex, Mesh, Draw, NativeApi
@@ -66,6 +67,18 @@ class FilteredPresentationApi(c.Structure):
         ('filtered',c.CFUNCTYPE(c.c_int,c.c_uint32,c.POINTER(PresentationFrame),c.c_uint32))]
 
 
+class Picture(c.Structure):
+    _fields_=[(n,c.c_uint32) for n in ('width','height','flags')]+[('argb',c.POINTER(c.c_uint32)),
+        ('depth',c.POINTER(c.c_float)),('overlay',c.POINTER(c.c_uint32))]
+
+class PictureApi(c.Structure):
+    _fields_=[('abi',c.c_uint32),('capture',c.CFUNCTYPE(c.c_int,c.c_uint32)),
+        ('read',c.CFUNCTYPE(c.c_int,c.c_uint32,c.POINTER(c.c_uint8),c.c_uint32,c.c_uint32,c.c_uint32,c.POINTER(Picture))),
+        ('present',c.CFUNCTYPE(c.c_int,c.POINTER(c.c_uint32),c.c_uint32,c.c_uint32,c.c_uint32)),
+        ('begin_read',c.CFUNCTYPE(c.c_int,c.c_uint32,c.POINTER(c.c_uint8),c.c_uint32,c.c_uint32,c.c_uint32)),
+        ('finish_read',c.CFUNCTYPE(c.c_int,c.c_uint32,c.POINTER(Picture)))]
+
+
 class ResolutionApi(c.Structure):
     _fields_=[('abi',c.c_uint32),('set_scale',c.CFUNCTYPE(c.c_int,c.c_uint32)),
               ('raster_size',c.CFUNCTYPE(c.c_int,c.POINTER(c.c_uint32),c.POINTER(c.c_uint32)))]
@@ -87,6 +100,148 @@ PENDING=c.CFUNCTYPE(c.c_int,c.c_void_p,c.c_uint32,c.c_uint32)
 RETIRE=c.CFUNCTYPE(c.c_int,c.c_void_p,c.c_uint64)
 
 
+def check_picture(dll,scale,ram,frame,render,gx,clear,status,checks):
+    dll.gc_wii_native_picture_get_api.argtypes=[c.c_uint32]
+    dll.gc_wii_native_picture_get_api.restype=c.POINTER(PictureApi)
+    assert not dll.gc_wii_native_picture_get_api(1),'Unknown native picture ABI accepted'
+    api=dll.gc_wii_native_picture_get_api(2).contents
+    presentation=dll.gc_wii_native_presentation_get_api(2).contents
+    present=c.CFUNCTYPE(c.c_int,c.POINTER(c.c_uint8),c.c_uint32,c.c_uint32,c.c_uint32)(gx.present)
+    width,height,stride,copies=64,16,128,0
+
+    def quad(x0,x1,z,color,perspective):
+        # The same screen columns at any distance: eye-space x scales with it.
+        far=-z if perspective else 1
+        points=[(x0*2/width-1,-1),(x1*2/width-1,-1),(x1*2/width-1,1),(x0*2/width-1,1)]
+        vertices=(Vertex*4)(*[Vertex((c.c_float*3)(x*far,y*far,z),(c.c_float*4)(*color,1),(c.c_float*2)(0,0))
+            for x,y in points])
+        mesh=render.create(c.byref(Mesh(vertices,(c.c_uint16*6)(0,1,2,0,2,3),4,6)));assert mesh
+        draw=Draw();draw.mesh=mesh;draw.model_view[:]=(1,0,0,0,0,1,0,0,0,0,1,0)
+        draw.material.flags=2|4|8 # test always, write
+        near,limit=1.,101.
+        draw.projection[:]=((1,0,0,0, 0,1,0,0, 0,0,-near/(limit-near),-limit*near/(limit-near), 0,0,-1,0)
+            if perspective else (1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1))
+        draw.width=draw.clip_width=width;draw.height=draw.clip_height=height;draw.far_depth=1
+        assert render.draw(c.byref(draw)),status().error.decode()
+        render.destroy(mesh)
+
+    def shoot(address,margin=False,scale_y=256,flags=3|4,rows=height,show=height):
+        nonlocal copies
+        if margin:
+            pixels=(c.c_uint8*(80*height*4))(*((9,90,200,255)*(80*height)))
+            assert presentation.set_frame(address,c.byref(PresentationFrame(pixels,80,height,width,len(pixels))))
+        value=DisplayCopy(address,stride,0,0,width,rows,scale_y,0,0,flags)
+        value.filter[:]=(0,0,21,22,21,0,0)
+        value.clear_value=Clear(0,0,0,0,0,0,0,255,0xffffff,7)
+        assert frame.copy(c.byref(value)),status().error.decode()
+        assert frame.complete(0,0);copies+=1
+        source=c.cast(c.addressof(ram)+(address&0x0fffffff),c.POINTER(c.c_uint8))
+        picture=Picture()
+        assert api.read(address,source,width,show,stride,c.byref(picture))
+        count=picture.width*picture.height
+        argb=picture.argb[:count]
+        depth=picture.depth[:count] if picture.depth else None
+        overlay=picture.overlay[:count] if picture.overlay else None
+        # The picture is exactly what the ordinary present shows.
+        assert presentation.source(address) and present(source,width,show,stride)
+        w=c.c_uint32();h=c.c_uint32()
+        if presentation.read(None,0,c.byref(w),c.byref(h)):
+            assert (w.value,h.value)==(picture.width,picture.height)
+            shown=(c.c_uint8*(count*4))();assert presentation.read(shown,len(shown),c.byref(w),c.byref(h))
+            shown=struct.unpack(f'<{count}I',bytes(shown))
+            assert argb==[0xff000000|(p&0xff00)|((p&255)<<16)|((p>>16)&255) for p in shown],'Read differs from present'
+        else:assert (picture.width,picture.height)==(width,show)
+        return picture,argb,depth,overlay
+
+    def scene():
+        clear(0,0,width,height,(0,0,0))
+        quad(0,20,-11,(1,0,0),True);quad(20,40,-51,(0,1,0),True)
+
+    assert not api.read(0x90020000,None,width,height,stride,c.byref(Picture()))
+    scene();picture,_,depth,_=shoot(0x90020000)
+    assert not picture.flags and not depth,'Depth without a capture'
+    assert api.capture(1)
+    # Two distances, a cleared background and an overlay drawn after them,
+    # with title margins. The copy clears depth, so this also proves the order.
+    scene();quad(10,14,-.5,(1,1,1),False)
+    picture,argb,depth,overlay=shoot(0x90020000,margin=True)
+    assert picture.flags==1 and (picture.width,picture.height)==(80*scale,height*scale),(picture.width,picture.height,picture.flags)
+    expected=lambda x:0. if x<0 or x>=width else .1 if x<20 else .5 if x<40 else 1.
+    for y in range(picture.height):
+        for x in range(picture.width):
+            at=y*picture.width+x;column=x//scale-8
+            assert abs(depth[at]-expected(column))<1e-4,('depth',x,y,depth[at],expected(column))
+            assert overlay[at]==(0xffffffff if 10<=column<14 else 0),('overlay',x,y,hex(overlay[at]))
+    checks.append('picture read matches present; linear depth from before the copy clear; overlay marks only later orthographic draws')
+    # A copy with vertical scaling still finds the depth of its own rows.
+    scene();quad(10,14,-.5,(1,1,1),False);picture,_,depth,overlay=shoot(0x90022000,scale_y=512,rows=8)
+    assert picture.flags==1 and (picture.width,picture.height)==(width,height)
+    assert abs(depth[5]-.1)<1e-4 and abs(depth[15*width+30]-.5)<1e-4 and overlay[15*width+12] and not overlay[15*width+20]
+    # The overlay's own depth does not replace the scene's; a full fade is not an overlay.
+    assert abs(depth[12]-.1)<1e-4
+    scene();quad(0,64,-.5,(.5,.5,.5),False);picture,_,depth,overlay=shoot(0x90020000)
+    assert picture.flags==1 and overlay is None and abs(depth[5]-.1)<1e-4
+    clear(0,0,width,height,(0,0,80));quad(10,14,-.5,(1,1,1),False);picture,_,depth,overlay=shoot(0x90020000)
+    assert not picture.flags and depth is None and overlay is None,'2D picture reported a scene'
+    # In two steps: later draws, copies, presents and changed bytes are not in it.
+    def planes(p):
+        n=p.width*p.height
+        return p.width,p.height,p.flags,p.argb[:n],p.depth[:n] if p.depth else None,p.overlay[:n] if p.overlay else None
+    late=Picture();assert api.finish_read(1,c.byref(late))==-1 and not status().error
+    scene();quad(10,14,-.5,(1,1,1),False);shoot(0x90020000,margin=True)
+    source=c.cast(c.addressof(ram)+0x20000,c.POINTER(c.c_uint8))
+    assert api.read(0x90020000,source,width,height,stride,c.byref(late));want=planes(late);assert want[2]==1 and want[4] and want[5]
+    for other in (False,True):
+        assert api.begin_read(0x90020000,source,width,height,stride)
+        kept=bytes(ram[0x20000:0x20000+stride*height])
+        clear(0,0,width,height,(80,0,0));quad(0,20,-2,(0,1,0),True)
+        ram[0x20000]^=1
+        if other:
+            pixels=(c.c_uint32*(99*55))(*range(99*55));assert api.present(pixels,99,55,99),status().error.decode()
+        deadline=time.monotonic()+5;got=0
+        while not got and time.monotonic()<deadline:got=api.finish_read(0,c.byref(late))
+        assert got==1,'A begun read never finished'
+        assert planes(late)==want,'A begun read changed with what came after it'
+        assert api.finish_read(0,c.byref(late))==-1
+        ram[0x20000:0x20000+len(kept)]=kept
+    # Another read gives up the one before.
+    assert api.begin_read(0x90020000,source,width,height,stride) and api.begin_read(0x90020000,source,width,height,stride)
+    assert api.finish_read(1,c.byref(late))==1 and planes(late)[3]==want[3] and api.finish_read(1,c.byref(late))==-1
+    assert api.begin_read(0x90020000,source,width,height,stride)
+    assert api.read(0x90020000,source,width,height,stride,c.byref(late)) and planes(late)[3]==want[3]
+    assert api.finish_read(1,c.byref(late))==-1 and not status().error
+    assert api.begin_read(0x90020000,source,width,height,stride) and api.capture(0) and api.finish_read(1,c.byref(late))==-1
+    assert api.capture(1)
+    checks.append('a read in two steps equals read(), whatever is drawn or presented in between')
+    # Changed bytes, or the bytes of another address, own no depth.
+    scene();shoot(0x90020000)
+    source=c.cast(c.addressof(ram)+0x20000,c.POINTER(c.c_uint8));picture=Picture()
+    assert api.read(0x90020000,source,width,height,stride,c.byref(picture)) and picture.flags==1
+    assert api.read(0x90024000,source,width,height,stride,c.byref(picture)) and not picture.flags
+    ram[0x20000]^=1
+    assert api.read(0x90020000,source,width,height,stride,c.byref(picture)) and not picture.flags
+    checks.append('row-scaled copies keep depth; fades, 2D, changed and foreign bytes have none')
+    before=bytes(ram[0x20000:0x20800])
+    for w,h in ((123,45),(1712,960),(123,45)):
+        pixels=(c.c_uint32*((w+3)*h))(*[(x*7919)&0xffffff for x in range((w+3)*h)])
+        assert api.present(pixels,w,h,w+3),status().error.decode()
+        got_w=c.c_uint32();got_h=c.c_uint32()
+        assert presentation.read(None,0,c.byref(got_w),c.byref(got_h)) and (got_w.value,got_h.value)==(w,h)
+        shown=(c.c_uint8*(w*h*4))();assert presentation.read(shown,len(shown),c.byref(got_w),c.byref(got_h))
+        for at in range(0,w*h,37):
+            p=pixels[at//w*(w+3)+at%w]
+            assert tuple(shown[at*4:at*4+4])==((p>>16)&255,(p>>8)&255,p&255,255),(at,hex(p),shown[at*4:at*4+4])
+    assert not api.present(pixels,40000,1,40000) and not api.present(pixels,16,16,8) and not api.present(None,16,16,16)
+    assert bytes(ram[0x20000:0x20800])==before,'Picture present changed physical XFB bytes'
+    assert api.capture(0)
+    scene();picture,_,depth,_=shoot(0x90020000);assert not picture.flags and depth is None
+    # Leave the scanout the following checks compare against.
+    assert presentation.source(0x90010000)
+    assert present(c.cast(c.addressof(ram)+0x10000,c.POINTER(c.c_uint8)),16,2,32)
+    checks.append('pictures of changing sizes present exactly; refused sizes and a stopped capture have no effect')
+    return copies
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library',type=Path,required=True)
@@ -96,6 +251,7 @@ def main():
     parser.add_argument('--video',action='store_true',help='Qualify idle dimming and restoration on actual scanout')
     parser.add_argument('--presentation',action='store_true',help='Qualify immutable title margins and unchanged physical copies')
     parser.add_argument('--filtered-presentation',action='store_true',help='Compare filtered title margins with real copy/VI pixels, tint and retained generations')
+    parser.add_argument('--picture',action='store_true',help='Qualify reading the shown picture with depth and overlay, and presenting another')
     parser.add_argument('--capture',action='store_true',help='Qualify native tiled texture capture and immutable CPU observation')
     parser.add_argument('--resolution',type=int,choices=(1,2,3,4,8,16),default=1)
     parser.add_argument('--efb-height',type=int,choices=(480,528),default=480)
@@ -360,6 +516,11 @@ def main():
             else:assert present(c.cast(c.addressof(mem2)+0x10000,c.POINTER(c.c_uint8)),16,2,32)
             assert not presentation.read(None,0,c.byref(ww),c.byref(hh))
             checks.append('title margins stay with their own address/generation; center and physical XFB unchanged')
+        if args.picture:
+            assert args.eager,'The picture extension reads RAM-backed scanouts'
+            dll.gc_wii_native_presentation_get_api.argtypes=[c.c_uint32]
+            dll.gc_wii_native_presentation_get_api.restype=c.POINTER(FilteredPresentationApi)
+            presentation_copies+=check_picture(dll,args.resolution,mem2,frame,render,gx,clear,status,checks)
         if args.filtered_presentation:
             dll.gc_wii_native_presentation_get_api.argtypes=[c.c_uint32]
             dll.gc_wii_native_presentation_get_api.restype=c.POINTER(FilteredPresentationApi)

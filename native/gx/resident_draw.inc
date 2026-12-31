@@ -74,6 +74,7 @@ bool submit_resident_draw(const ResidentMesh& geometry,const ResidentDraw& draw)
     const auto pixels=push_uniform_dedup(g_pixelUniformCache,reinterpret_cast<const uint8_t*>(&pixel),sizeof(pixel));
     retain_resident_geometry(geometry);
     set_next_draw_flat(vertex.projection[3][3]==1.f);
+    machine_next_draw_depth(vertex.projection[2][2],vertex.projection[2][3]);
     push_draw_command(DrawData{.pipeline=pipeline,.depthPipeline=depthPipeline,.uniformRange=uniforms,
         .pixelUniformRange=pixels,.indexCount=geometry->index_count,.textureBindGroup=textureGroup,
         .tev=true,.resident=geometry.get()});

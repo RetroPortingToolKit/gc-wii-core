@@ -2,6 +2,13 @@
 
 Consumer-visible changes that require action when bumping this core.
 
+## Native picture extension
+
+- Optional `gc_wii_native_picture_get_api` (`gcnllr/native_picture.h`): read the
+  picture a scanout is about to show at its full size, with depth and overlay,
+  with or without waiting for the GPU, and present another picture of any size. No action is needed when bumping; a
+  consumer that does not look it up sees no change.
+
 ## Widescreen host target
 
 - With widescreen selected (`GCNLLR_DISPLAY_FILL_WINDOW` or
