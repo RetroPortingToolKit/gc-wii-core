@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT
+// Read the picture a scanout shows, and present another one in its place.
+static gpu::TextureWithSampler picture_stock;
+static std::shared_ptr<gpu::TextureWithSampler> picture_target;
+static wgpu::Buffer picture_input,picture_readback;
+static uint64_t picture_input_capacity{},picture_readback_capacity{};
+static std::vector<uint32_t> picture_argb,picture_overlay;
+static std::vector<float> picture_depth;
+
+void set_picture_capture(bool enabled) {
+    if(picture_capture==enabled)return;
+    picture_capture=enabled;gfx::machine_picture_capture(enabled);
+    if(enabled)return;
+    // Retained copies keep their margins and raster, but no depth.
+    for(auto& entry:cpu_presentations)if(entry.frame && entry.frame->layers) {
+        auto plain=std::make_shared<PresentationFrame>(*entry.frame);
+        plain->layers.reset();entry.frame=std::move(plain);
+    }
+    picture_buffers={};picture_scene.reset();
+    picture_argb={};picture_overlay={};picture_depth={};
+    worker::synchronize();picture_readback={};picture_readback_capacity=0;
+}
+// A copy with vertical scaling reaches RAM with repeated or dropped rows. It is
+// shown from those bytes, but its depth and overlay still belong to it.
+static std::shared_ptr<const PresentationFrame> scaled_presentation(uint32_t address,const uint8_t* yuy2,
+        uint32_t width,uint32_t height,uint32_t stride) {
+    const size_t row=size_t(width)*2;
+    for(auto i=cpu_presentations.rbegin();i!=cpu_presentations.rend();++i) {
+        const auto* layers=i->frame?i->frame->layers.get():nullptr;
+        if(!layers || layers->yscale==1.f || i->frame->source!=address || layers->width!=width ||
+           layers->output_rows!=height || i->yuy2.size()!=row*layers->rows)continue;
+        bool same=true;
+        for(uint32_t y=0;same && y<height;y++) {
+            const auto from=std::min<size_t>(layers->rows-1,size_t(float(y)/layers->yscale+0.5f));
+            same=!std::memcmp(yuy2+size_t(y)*stride,i->yuy2.data()+from*row,row);
+        }
+        if(same)return i->frame;
+    }
+    return {};
+}
+static wgpu::Buffer& reserve_picture(wgpu::Buffer& buffer,uint64_t& capacity,uint64_t bytes,wgpu::BufferUsage usage,const char* label) {
+    if(!buffer || capacity<bytes) {
+        const wgpu::BufferDescriptor desc{.label=label,.usage=usage,.size=bytes};
+        buffer=gpu::g_device.CreateBuffer(&desc);capacity=bytes;
+    }
+    return buffer;
+}
+bool read_picture(uint32_t address,const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride,GcWiiNativePicture* out) {
+    if(!yuy2 || !out || !width || !height || width>640 || height>576 || (width&1) || stride<width*2)return false;
+    address&=0x1fffffffu;
+    validate_submission();submit_copies();
+    const auto frame=matching_presentation(address,yuy2,width,height,stride);
+    const auto owner=frame?frame:scaled_presentation(address,yuy2,width,height,stride);
+    const auto layers=owner && owner->layers && owner->layers->scene?owner->layers:nullptr;
+    if(!picture_stock.texture || picture_stock.size.width!=width || picture_stock.size.height!=height) {
+        worker::synchronize();
+        picture_stock.size={width,height,1};picture_stock.format=wgpu::TextureFormat::RGBA8Unorm;
+        const wgpu::TextureDescriptor desc{.label="Native picture scanout",.usage=wgpu::TextureUsage::StorageBinding|
+            wgpu::TextureUsage::TextureBinding|wgpu::TextureUsage::CopySrc,.size=picture_stock.size,.format=picture_stock.format};
+        picture_stock.texture=gpu::g_device.CreateTexture(&desc);picture_stock.view=picture_stock.texture.CreateView();
+        const wgpu::SamplerDescriptor sampler{.magFilter=wgpu::FilterMode::Linear,.minFilter=wgpu::FilterMode::Linear};
+        picture_stock.sampler=gpu::g_device.CreateSampler(&sampler);
+    }
+    // Reading does not change what read_rgba reports as the last present.
+    const bool shown=presentation_shown;
+    const auto view=prepare_presentation(picture_stock,frame);
+    presentation_shown=shown && presentation_output;
+    const gpu::TextureWithSampler picture=view?*view:picture_stock;
+    const uint32_t columns=picture.size.width,lines=picture.size.height;
+    const uint32_t pitch=(columns*4+255)&~255u;
+    const uint64_t color=uint64_t(pitch)*lines;
+    const uint64_t extra=layers?uint64_t(layers->columns)*layers->lines*4:0;
+    std::vector<uint8_t> input(size_t(width)*height*2);
+    for(uint32_t y=0;y<height;y++)std::memcpy(input.data()+size_t(y)*width*2,yuy2+size_t(y)*stride,width*2);
+    struct Result {const uint8_t* bytes{};wgpu::Buffer buffer;std::exception_ptr error;bool done{};};
+    auto result=std::make_shared<Result>();
+    worker::enqueue_work([=,input=std::move(input),pixels=presentation_pixels,pipeline=presentation_pipeline] {
+      try {
+        const auto& source=reserve_picture(picture_input,picture_input_capacity,input.size(),
+            wgpu::BufferUsage::Storage|wgpu::BufferUsage::CopyDst,"Native picture YUY2 bytes");
+        result->buffer=reserve_picture(picture_readback,picture_readback_capacity,color+extra,
+            wgpu::BufferUsage::MapRead|wgpu::BufferUsage::CopyDst,"Native picture readback");
+        gpu::g_queue.WriteBuffer(source,0,input.data(),input.size());
+        auto encoder=gpu::g_device.CreateCommandEncoder();
+        decode_scanout(encoder,source,picture_stock,width,height);
+        if(view)encode_presentation(encoder,picture_stock,picture,pixels,pipeline,*frame,false);
+        const wgpu::TexelCopyTextureInfo from{.texture=picture.texture};
+        const wgpu::TexelCopyBufferInfo to{.layout={.bytesPerRow=pitch,.rowsPerImage=lines},.buffer=result->buffer};
+        encoder.CopyTextureToBuffer(&from,&to,&picture.size);
+        if(extra)encoder.CopyBufferToBuffer(*layers->storage,0,result->buffer,color,extra);
+        const auto commands=encoder.Finish();gpu::g_queue.Submit(1,&commands);
+        const auto future=result->buffer.MapAsync(wgpu::MapMode::Read,0,color+extra,wgpu::CallbackMode::WaitAnyOnly,
+            [result,total=color+extra](wgpu::MapAsyncStatus status,wgpu::StringView) {
+                if(status==wgpu::MapAsyncStatus::Success)
+                    result->bytes=static_cast<const uint8_t*>(result->buffer.GetConstMappedRange(0,total));
+                result->done=true;
+            });
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        gpu::g_instance.WaitAny(future,5000000000ull);
+        while(!result->done && std::chrono::steady_clock::now()<deadline) {
+            gpu::g_instance.WaitAny(future,0);
+            if(!result->done)std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        if(!result->bytes) {picture_readback={};picture_readback_capacity=0;}
+      }catch(...) {result->error=std::current_exception();picture_readback={};picture_readback_capacity=0;}
+    });
+    worker::synchronize();validate_submission();
+    if(result->error)std::rethrow_exception(result->error);
+    if(!result->bytes)throw std::runtime_error("Native picture readback failed");
+    const size_t count=size_t(columns)*lines;
+    picture_argb.resize(count);
+    for(uint32_t y=0;y<lines;y++) {
+        const auto* from=reinterpret_cast<const uint32_t*>(result->bytes+size_t(y)*pitch);
+        auto* to=picture_argb.data()+size_t(y)*columns;
+        for(uint32_t x=0;x<columns;x++)
+            to[x]=0xff000000u|(from[x]&0xff00u)|((from[x]&0xffu)<<16)|((from[x]>>16)&0xffu);
+    }
+    bool scene=false,overlay=false;
+    if(layers) {
+        const uint32_t center=frame && frame->raster?uint32_t(uint64_t(lines)*frame->raster_width/frame->raster_height):width;
+        const uint32_t left=(columns-center)/2;
+        const auto* words=reinterpret_cast<const uint32_t*>(result->bytes+color);
+        picture_depth.assign(count,0.f);picture_overlay.assign(count,0);
+        std::vector<uint32_t> map(center);
+        for(uint32_t x=0;x<center;x++)map[x]=uint32_t(uint64_t(x)*layers->columns/center);
+        uint32_t low=0xffffffu,high=0;uint64_t marked=0;
+        for(uint32_t y=0;y<lines;y++) {
+            uint32_t row=uint32_t(uint64_t(y)*layers->lines/lines);
+            if(!frame) {
+                const auto line=std::min<size_t>(layers->rows-1,size_t(float(y)/layers->yscale+0.5f));
+                row=uint32_t(line*layers->lines/layers->rows);
+            }
+            const auto* from=words+size_t(row)*layers->columns;
+            auto* depth=picture_depth.data()+size_t(y)*columns+left;
+            auto* mask=picture_overlay.data()+size_t(y)*columns+left;
+            for(uint32_t x=0;x<center;x++) {
+                const uint32_t word=from[map[x]],value=word&0xffffffu;
+                low=std::min(low,value);high=std::max(high,value);
+                depth[x]=float(value)*(1.f/16777215.f);
+                mask[x]=uint32_t(int32_t(word)>>31);marked+=word>>31;
+            }
+        }
+        scene=high>low;
+        overlay=scene && marked && marked*2<=uint64_t(center)*lines;
+    }
+    worker::enqueue_work([result] {result->buffer.Unmap();});
+    *out={columns,lines,scene?GC_WII_NATIVE_PICTURE_SCENE:0u,picture_argb.data(),
+        scene?picture_depth.data():nullptr,overlay?picture_overlay.data():nullptr};
+    return true;
+}
+bool picture_fits(uint32_t width,uint32_t height) {
+    wgpu::Limits limits{};gpu::g_device.GetLimits(&limits);
+    return width && height && width<=limits.maxTextureDimension2D && height<=limits.maxTextureDimension2D;
+}
+bool present_picture(const uint32_t* argb,uint32_t width,uint32_t height,uint32_t stride) {
+    validate_submission();
+    frame_presentation.reset();presentation_shown=false;
+    if(!picture_target || picture_target->size.width!=width || picture_target->size.height!=height) {
+        // Aurora borrows this descriptor until its queued clear, as above.
+        if(picture_target){worker::synchronize();++scanout_joins;}
+        auto next=std::make_shared<gpu::TextureWithSampler>();
+        next->size={width,height,1};next->format=wgpu::TextureFormat::RGBA8Unorm;
+        const wgpu::TextureDescriptor desc{.label="Presented native picture",
+            .usage=wgpu::TextureUsage::TextureBinding|wgpu::TextureUsage::CopyDst|wgpu::TextureUsage::CopySrc,
+            .size=next->size,.format=next->format};
+        next->texture=gpu::g_device.CreateTexture(&desc);next->view=next->texture.CreateView();
+        const wgpu::SamplerDescriptor sampler{.magFilter=wgpu::FilterMode::Linear,.minFilter=wgpu::FilterMode::Linear};
+        next->sampler=gpu::g_device.CreateSampler(&sampler);picture_target=std::move(next);
+    }
+    std::vector<uint32_t> rgba(size_t(width)*height);
+    const uint32_t shift=idle_dimming?2:0,keep=idle_dimming?0x3f3f3fu:0xffffffu;
+    for(uint32_t y=0;y<height;y++) {
+        const auto* from=argb+size_t(y)*stride;auto* to=rgba.data()+size_t(y)*width;
+        for(uint32_t x=0;x<width;x++) {
+            const uint32_t p=(from[x]>>shift)&keep;
+            to[x]=0xff000000u|(p&0xff00u)|((p&0xffu)<<16)|(p>>16);
+        }
+    }
+    ++scanout_frames;
+    gfx::machine_encode_tail([target=picture_target,rgba=std::move(rgba)](wgpu::CommandEncoder&) {
+        try {
+            const wgpu::TexelCopyTextureInfo to{.texture=target->texture};
+            const wgpu::TexelCopyBufferLayout layout{.bytesPerRow=target->size.width*4,.rowsPerImage=target->size.height};
+            gpu::g_queue.WriteTexture(&to,rgba.data(),rgba.size()*4,&layout,&target->size);
+        }catch(...) {record_submission_error();}
+    });
+    picture_shown=picture_target;
+    queue_typed_display(picture_target);
+    return continue_after_scanout();
+}
+static void release_picture() {
+    picture_capture=false;gfx::machine_picture_capture(false);
+    picture_buffers={};picture_scene.reset();picture_depth_pipeline={};picture_overlay_pipeline={};
+    picture_stock={};picture_target.reset();picture_shown.reset();
+    picture_input={};picture_input_capacity=0;picture_readback={};picture_readback_capacity=0;
+    picture_argb={};picture_overlay={};picture_depth={};
+}

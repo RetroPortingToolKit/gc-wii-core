@@ -162,6 +162,21 @@ scanouts. Unknown ABI versions and modes reject without changing state.
 `test_native_frame_gpu.py --output --video --efb-height 528` verifies dimming,
 exact restoration and direct/materialized presentation parity on the real GPU.
 
+Optional `gc_wii_native_picture_get_api(1)` lets a consumer filter the finished
+picture without losing size. `read` returns exactly what a RAM-backed scanout is
+about to show, with title margins and the high-resolution raster, plus depth and
+an overlay mask when `set_capture` was on at its display copy. Depth is linear
+between the near and far plane of the projection most perspective draws used. It
+is taken before the copy clear and before the trailing orthographic draws; the
+mask marks the pixels those draws changed. `present` shows a picture of any size
+in place of the scanout, with the same aspect, dimming and interpolation. Capture
+is off by default and then records nothing. The table is exported only by typed
+output with queued presentation. EFB, XFB bytes and guest timing never change. A
+copy made of several bands reports no depth, and at the full 640x528 rectangle
+the mask is compared at native size.
+`test_native_frame_gpu.py --eager --picture --efb-height 528 --resolution N`
+checks picture, depth, mask and present on the real GPU.
+
 Optional `gc_wii_native_resolution_get_api(1)` selects an integer display raster
 scale between frames and reports its actual attachment dimensions. One prepared
 native draw stream is encoded into the original EFB and an independent display

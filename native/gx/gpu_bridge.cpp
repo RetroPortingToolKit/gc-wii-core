@@ -66,6 +66,8 @@ void machine_encode_tail(std::function<void(wgpu::CommandEncoder&)>);
 void machine_present_next_scanout(std::shared_ptr<const webgpu::TextureWithSampler>,
                                   uint32_t targetFps, uint32_t aspectWidth, uint32_t aspectHeight,
                                   uint64_t native_ns, uint32_t layout);
+void machine_picture_capture(bool enabled);
+bool machine_picture_layers(const TextureHandle& scene,ClipRect rect,float depth[2],bool& overlay,TextureHandle& display);
 void machine_encode_before_draw(std::function<void(wgpu::CommandEncoder&)>);
 }
 
@@ -123,6 +125,7 @@ struct DisplayStorage {
 };
 static DisplayStorage<gpu::TextureWithSampler> display_rasters;
 static DisplayStorage<wgpu::Buffer> display_buffers;
+struct PictureLayers;
 struct PresentationFrame {
     uint32_t source{},width{},height{},stock_width{};
     std::vector<uint8_t> rgba;
@@ -132,6 +135,8 @@ struct PresentationFrame {
     bool filtered{};
     uint32_t tint{0xffffffffu},filter_step{1};
     std::array<uint32_t,3> filter{};
+    // Depth and overlay of the same copy, while a picture capture is on.
+    std::shared_ptr<const PictureLayers> layers;
 };
 static std::shared_ptr<PresentationFrame> pending_presentation;
 static float artwork_fraction{};
@@ -158,6 +163,8 @@ static wgpu::Buffer presentation_pixels;
 static uint64_t presentation_capacity{};
 static wgpu::ComputePipeline presentation_pipeline;
 static bool presentation_shown;
+// Set while the last present showed a host picture instead of a scanout.
+static std::shared_ptr<const gpu::TextureWithSampler> picture_shown;
 static std::shared_ptr<const PresentationFrame> frame_presentation;
 struct CpuPresentation {std::vector<uint8_t> yuy2;std::shared_ptr<const PresentationFrame> frame;};
 static std::vector<CpuPresentation> cpu_presentations;
@@ -356,6 +363,7 @@ static void encode_raster_display(wgpu::CommandEncoder& encoder,const DisplayBan
 }
 static size_t pending_displays{};
 #if GCNLLR_NATIVE_TYPED_OUTPUT
+#include "picture_capture.inc"
 static constexpr char display_sampling_shader[]="";
 static constexpr char display_encode_shader[]=R"(
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -933,7 +941,22 @@ void record_display_copy(const gxruntime::gxcore::EfbCopyCommand& copy,const Dis
         band.texture=gfx::new_render_texture(copy.width,capture_height,GX_TF_RGBA8,"GameCube native display band and filter halo");
     const gfx::ClipRect capture_rect{int(copy.src_x*fb.size.width/efb_width),int(capture_y*fb.size.height/efb_height),
         int(copy.width*fb.size.width/efb_width),int(capture_height*fb.size.height/efb_height)};
+    std::shared_ptr<PictureLayers> layers;
+    if(picture_capture) {
+        layers=picture_split(band.texture,capture_rect);
+        if(layers->overlay)record_picture_depth(*layers,copy.src_x,copy.src_y,copy.width,copy.height);
+    }
     gfx::resolve_pass(band.texture,capture_rect,false,false,false,{},0,GX_TF_RGBA8);
+    if(layers) {
+        if(!frame)frame=std::make_shared<PresentationFrame>();
+        frame->source=copy.dest_address&0x1fffffffu;
+        layers->width=copy.width;layers->rows=copy.height;
+        layers->output_rows=output_rows;layers->yscale=yscale;
+        if(layers->overlay)record_picture_overlay(*layers,band.texture,copy.src_x,copy.src_y,copy.height,
+            above,below,weights[0] || weights[2]);
+        else if(layers->scene)record_picture_depth(*layers,copy.src_x,copy.src_y,copy.width,copy.height);
+        frame->layers=std::move(layers);
+    }
     if(scale>1) {
         if(!frame)frame=std::make_shared<PresentationFrame>();
         frame->source=copy.dest_address&0x1fffffffu;
@@ -1416,6 +1439,39 @@ static std::shared_ptr<gpu::TextureWithSampler> local_scanout_target(const wgpu:
     return target;
 }
 
+static bool continue_after_scanout() {
+    recorded_copies=false;
+    aurora::imgui::new_frame(aurora::window::get_window_size());
+    // Aurora's bounded frame packets provide backpressure. Real CPU/PE reads,
+    // screenshot observations and shutdown still wait for their required data.
+    // The slot wait is recorded once, by acquire_frame_slot's span.
+    const bool ready=gfx::begin_frame(true);
+    present_trace::mark(present_trace::Lane::source,present_trace::Event::frame_slot_ready,scanout_frames);
+    return ready;
+}
+#if GCNLLR_NATIVE_TYPED_OUTPUT
+// Present one completed view with the frame that ends here.
+static void queue_typed_display(std::shared_ptr<const gpu::TextureWithSampler> display) {
+    const auto aspect=display_aspect::snapshot();
+    if(typed_target) {
+        // Interpolate the completed high-resolution view, never the guest
+        // copy or a later frame's mutable EFB. The worker holds this packet
+        // through submit and carries its aspect into every deferred phase.
+        gfx::machine_present_next_scanout(std::move(display),typed_target,
+            aspect.numerator,aspect.denominator,scanout_native_ns,0);
+        aurora_end_frame();
+        worker::enqueue_work([aspect] {display_aspect::publish(aspect);});
+    } else {
+        worker::enqueue_work([display,aspect] {
+            display_aspect::active=aspect;gpu::set_present_source_override(display.get());
+        });
+        aurora_end_frame();
+        worker::enqueue_work([display,aspect] {
+            gpu::set_present_source_override(nullptr);display_aspect::publish(aspect);display_aspect::active={};
+        });
+    }
+}
+#endif
 static bool queue_scanout_packet(
         std::function<void(wgpu::CommandEncoder&,const gpu::TextureWithSampler&,wgpu::Origin3D)> encode,
         uint32_t color_scale=0) {
@@ -1434,6 +1490,7 @@ static bool queue_scanout_packet(
     // Keep the exact texture generation with its render packet, even if the
     // caller changes geometry before the render worker reaches this frame.
     const auto target=queued_scanout;++scanout_frames;
+    picture_shown.reset();
     const auto frame=frame_presentation;
     const auto view=GCNLLR_NATIVE_TYPED_OUTPUT?prepare_presentation(*target,frame):nullptr;
     const auto view_pixels=presentation_pixels;
@@ -1469,24 +1526,7 @@ static bool queue_scanout_packet(
         }
     });
 #if GCNLLR_NATIVE_TYPED_OUTPUT
-    const auto aspect=display_aspect::snapshot();
-    if(typed_target) {
-        // Interpolate the completed high-resolution view, never the guest
-        // copy or a later frame's mutable EFB. The worker holds this packet
-        // through submit and carries its aspect into every deferred phase.
-        gfx::machine_present_next_scanout(std::move(display),typed_target,
-            aspect.numerator,aspect.denominator,scanout_native_ns,0);
-        aurora_end_frame();
-        worker::enqueue_work([aspect] {display_aspect::publish(aspect);});
-    } else {
-        worker::enqueue_work([display,aspect] {
-            display_aspect::active=aspect;gpu::set_present_source_override(display.get());
-        });
-        aurora_end_frame();
-        worker::enqueue_work([display,aspect] {
-            gpu::set_present_source_override(nullptr);display_aspect::publish(aspect);display_aspect::active={};
-        });
-    }
+    queue_typed_display(std::move(display));
 
 #else
     const bool adapted_view = display != target;
@@ -1499,14 +1539,7 @@ static bool queue_scanout_packet(
     present_trace::mark(present_trace::Lane::source,present_trace::Event::scanout_queued,scanout_frames);
 
 #endif
-    recorded_copies=false;
-    aurora::imgui::new_frame(aurora::window::get_window_size());
-    // Aurora's bounded frame packets provide backpressure. Real CPU/PE reads,
-    // screenshot observations and shutdown still wait for their required data.
-    // The slot wait is recorded once, by acquire_frame_slot's span.
-    const bool ready=gfx::begin_frame(true);
-    present_trace::mark(present_trace::Lane::source,present_trace::Event::frame_slot_ready,scanout_frames);
-    return ready;
+    return continue_after_scanout();
 }
 static bool queue_scanout(const wgpu::Buffer& buffer,uint32_t width,uint32_t height,
         std::vector<DisplaySpan> spans={},std::vector<uint8_t> cpu={},EncodedImageHandle retained={}) {
@@ -1715,12 +1748,13 @@ static gpu::TextureWithSampler* compose_presentation(const gpu::TextureWithSampl
     return output.get();
 }
 bool read_presentation(uint8_t* output,uint32_t capacity,uint32_t* width,uint32_t* height) {
-    if(!width || !height || !presentation_shown)return false;
-    *width=presentation_output->size.width;*height=presentation_output->size.height;
+    const auto shown=picture_shown?picture_shown:presentation_shown?presentation_output:nullptr;
+    if(!width || !height || !shown)return false;
+    *width=shown->size.width;*height=shown->size.height;
     if(!output)return true;
     if(uint64_t(*width)*(*height)*4>capacity)return false;
     worker::synchronize();validate_submission();
-    const auto rgba=gfx::read_texture_rgba8(presentation_output->texture,presentation_output->size,presentation_output->format);
+    const auto rgba=gfx::read_texture_rgba8(shown->texture,shown->size,shown->format);
     if(rgba.size()!=uint64_t(*width)*(*height)*4)return false;
     std::memcpy(output,rgba.data(),rgba.size());return true;
 }
@@ -1832,12 +1866,18 @@ bool present_display_spans(const std::vector<DisplaySpan>& spans,uint32_t width,
     return show_encoded_buffer(scanout_input,width,height);
 #endif
 }
-bool present(const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride) {
-    frame_presentation.reset();
+// The retained view of a RAM-backed scanout: same address and same bytes.
+static std::shared_ptr<const PresentationFrame> matching_presentation(uint32_t address,const uint8_t* yuy2,
+        uint32_t width,uint32_t height,uint32_t stride) {
     const size_t content_bytes=size_t(width)*height*2;
     if(stride==width*2 && yuy2)for(auto i=cpu_presentations.rbegin();i!=cpu_presentations.rend();++i)
-        if(presentation_source_selected && i->frame && i->frame->source==presentation_source_address &&
-           i->yuy2.size()==content_bytes && !std::memcmp(i->yuy2.data(),yuy2,content_bytes)) {frame_presentation=i->frame;break;}
+        if(i->frame && i->frame->source==address &&
+           i->yuy2.size()==content_bytes && !std::memcmp(i->yuy2.data(),yuy2,content_bytes))return i->frame;
+    return {};
+}
+bool present(const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride) {
+    frame_presentation=presentation_source_selected?
+        matching_presentation(presentation_source_address,yuy2,width,height,stride):nullptr;
     if(!yuy2 || stride<width*2)throw std::runtime_error("Invalid VI scanout bytes");
     prepare_scanout(width,height);
     const uint64_t bytes=uint64_t(width)*height*2;
@@ -1858,6 +1898,9 @@ bool present(const uint8_t* yuy2,uint32_t width,uint32_t height,uint32_t stride)
     return show_encoded_buffer(scanout_input,width,height);
 #endif
 }
+#if GCNLLR_NATIVE_TYPED_OUTPUT && GCNLLR_QUEUED_PRESENT
+#include "picture_output.inc"
+#endif
 void finish() {
     gfx::finish();
     gfx::end_frame([](wgpu::CommandEncoder& encoder) {
@@ -1905,6 +1948,9 @@ void release() {
     worker::synchronize();release_depth();
     gfx::machine_raster_targets({},{},{},1);raster_color={};raster_resolved={};raster_depth={};raster_scale=1;
     pending_presentation.reset();frame_presentation.reset();cpu_presentations.clear();presentation_shown=false;
+#if GCNLLR_NATIVE_TYPED_OUTPUT && GCNLLR_QUEUED_PRESENT
+    release_picture();
+#endif
     artwork_fraction=0.f;
     presentation_source_selected=false;presentation_source_address=0;
     presentation_output={};presentation_pixels={};presentation_capacity=0;presentation_pipeline={};

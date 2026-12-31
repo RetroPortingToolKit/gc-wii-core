@@ -6,6 +6,10 @@
 #include <span>
 #include <bit>
 
+namespace aurora::gfx {
+// The depth row of the next draw's projection, beside set_next_draw_flat.
+void machine_next_draw_depth(float scale,float offset);
+}
 namespace aurora::gfx::gxcore {
 struct ResidentGeometry {
     wgpu::Buffer vertices,indices;

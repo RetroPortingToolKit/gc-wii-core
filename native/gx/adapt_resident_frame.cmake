@@ -24,6 +24,15 @@ endif()
 string(REPLACE "${_raster_anchor}"
   "#include \"${CMAKE_CURRENT_LIST_DIR}/native_raster.inc\"\n${_raster_anchor}"
   _gcnllr_common "${_gcnllr_common}")
+# Optional native picture extension: note each recorded draw, then divide a
+# pass at its last perspective draw. Neither does anything without a capture.
+string(REPLACE "${_raster_anchor}"
+  "#include \"${CMAKE_CURRENT_LIST_DIR}/picture_layers.inc\"\n${_raster_anchor}"
+  _gcnllr_common "${_gcnllr_common}")
+gcnllr_draw_packet_replace(_gcnllr_common "static inline void push_command(CommandType type, const Command::Data& data) {"
+  "static void machine_note_draw(const Command& command);\nstatic inline void push_command(CommandType type, const Command::Data& data) {")
+gcnllr_draw_packet_replace(_gcnllr_common "  if (type == CommandType::Draw)\n    g_nextDrawFlat = -1;"
+  "  if (type == CommandType::Draw) {\n    machine_note_draw(renderPass.commands.back());\n    g_nextDrawFlat = -1;\n  }")
 gcnllr_draw_packet_replace(_gcnllr_common "  TextureHandle resolveTarget;"
   "  TextureHandle resolveTarget;\n  TextureHandle rasterCopy;")
 gcnllr_draw_packet_replace(_gcnllr_common "  prevPass.resolveFormat = resolveFormat;"
